@@ -1,0 +1,633 @@
+//! Tests Bluey against the app in `ios-test-peripheral`, which needs to be running
+//! on a nearby device. Pass `--two` to test with two devices at once.
+
+#![cfg(not(target_os = "android"))]
+
+#[cfg(not(target_arch = "wasm32"))]
+mod gatt_test {
+    use bluey::{
+        characteristic::{Characteristic, WriteType},
+        peripheral::Peripheral,
+        service::Service,
+        session::{Filter, Session, SessionConfig},
+        uuid::uuid_from_u16,
+        CacheMode, Event,
+    };
+    use futures::{Stream, StreamExt};
+    use std::fmt::Debug;
+    use std::future::Future;
+    use std::time::{Duration, Instant};
+    use tokio::time::{sleep, timeout};
+    use uuid::Uuid;
+
+    const HEART_RATE_SERVICE: Uuid = uuid_from_u16(0x180D);
+    const EXTENDED_PROPERTIES: Uuid = uuid_from_u16(0x2900);
+    const USER_DESCRIPTION: Uuid = uuid_from_u16(0x2901);
+    const CLIENT_CONFIGURATION: Uuid = uuid_from_u16(0x2902);
+
+    // These match ios-test-peripheral/BlueyPeripheral/App.swift
+    const TEST_SERVICE: Uuid = test_uuid(0x0001);
+    const READ: Uuid = test_uuid(0x0002);
+    const ECHO: Uuid = test_uuid(0x0003);
+    const WRITE_WITHOUT_RESPONSE: Uuid = test_uuid(0x0004);
+    const NOTIFY: Uuid = test_uuid(0x0005);
+    const INDICATE: Uuid = test_uuid(0x0006);
+    const REFUSED: Uuid = test_uuid(0x0007);
+    const INCLUDED_SERVICE: Uuid = test_uuid(0x0010);
+
+    const fn test_uuid(n: u128) -> Uuid {
+        Uuid::from_u128(0xB1E70000_5A3F_4DF6_B802_3D3011084818 | (n << 96))
+    }
+
+    #[derive(Default)]
+    struct Report {
+        passed: u32,
+        failed: u32,
+    }
+
+    impl Report {
+        fn check(&mut self, name: &str, ok: bool, detail: impl Debug) {
+            if ok {
+                self.passed += 1;
+            } else {
+                self.failed += 1;
+            }
+            println!("{} {name}: {detail:?}", if ok { "PASS" } else { "FAIL" });
+        }
+
+        fn check_ok<T: Debug>(&mut self, name: &str, result: Result<T, String>) {
+            self.check(name, result.is_ok(), result);
+        }
+
+        fn check_both<A: Debug, B: Debug>(
+            &mut self, name: &str, results: (Result<A, String>, Result<B, String>),
+        ) {
+            self.check(name, results.0.is_ok() && results.1.is_ok(), results);
+        }
+    }
+
+    const TIMED_OUT: &str = "TIMED OUT";
+
+    /// Bounds a request so that one that never completes is reported as a failure.
+    async fn limit<T>(request: impl Future<Output = bluey::Result<T>>) -> Result<T, String> {
+        match timeout(Duration::from_secs(8), request).await {
+            Ok(result) => result.map_err(|err| format!("{err:?}")),
+            Err(_) => Err(TIMED_OUT.to_string()),
+        }
+    }
+
+    async fn wait_for(
+        events: &mut (impl Stream<Item = Event> + Unpin), matches: impl Fn(&Event) -> bool,
+    ) -> bool {
+        timeout(Duration::from_secs(5), async {
+            while let Some(event) = events.next().await {
+                if matches(&event) {
+                    return true;
+                }
+            }
+            false
+        })
+        .await
+        .unwrap_or(false)
+    }
+
+    /// Discards events that have already been queued.
+    async fn drain(events: &mut (impl Stream<Item = Event> + Unpin)) {
+        while timeout(Duration::from_millis(1), events.next())
+            .await
+            .is_ok()
+        {}
+    }
+
+    fn read_counter(value: &[u8]) -> u32 {
+        u32::from_le_bytes(value.try_into().expect("a 4 byte counter"))
+    }
+
+    fn counts_from_zero(values: &[u32]) -> bool {
+        values.iter().enumerate().all(|(i, v)| *v == i as u32)
+    }
+
+    fn find(characteristics: &[Characteristic], uuid: Uuid) -> Characteristic {
+        characteristics
+            .iter()
+            .find(|c| c.uuid().ok() == Some(uuid))
+            .unwrap_or_else(|| panic!("Missing characteristic {uuid}"))
+            .clone()
+    }
+
+    async fn find_peripherals(session: &Session, count: usize) -> bluey::Result<Vec<Peripheral>> {
+        let mut events = Box::pin(session.events()?);
+        let mut filter = Filter::new();
+        filter.add_service(HEART_RATE_SERVICE);
+        session.start_scanning(filter).await?;
+
+        let mut found = vec![];
+        let _ = timeout(Duration::from_secs(15), async {
+            while found.len() < count {
+                match events.next().await {
+                    Some(Event::PeripheralFound {
+                        peripheral, name, ..
+                    }) if name == "BlueyTest" => found.push(peripheral),
+                    Some(_) => {}
+                    None => break,
+                }
+            }
+        })
+        .await;
+        session.stop_scanning().await?;
+        Ok(found)
+    }
+
+    async fn test_values(report: &mut Report, characteristics: &[Characteristic]) {
+        let read = find(characteristics, READ);
+        let echo = find(characteristics, ECHO);
+        let refused = find(characteristics, REFUSED);
+
+        let r = limit(read.read_value(CacheMode::Uncached)).await;
+        report.check("read", r.as_deref() == Ok(b"bluey-read"), r);
+
+        for len in [1, 20, 180, 400, 512] {
+            let data: Vec<u8> = (0..len).map(|i| (i * 7) as u8).collect();
+            let w = limit(echo.write_value(WriteType::WithResponse, &data)).await;
+            let r = limit(echo.read_value(CacheMode::Uncached)).await;
+            report.check(
+                &format!("write and read back {len} bytes"),
+                w.is_ok() && r.as_ref() == Ok(&data),
+                (w, r.map(|v| v.len())),
+            );
+        }
+
+        let write = find(characteristics, WRITE_WITHOUT_RESPONSE);
+        let w = limit(write.write_value(WriteType::WithoutResponse, b"no-response")).await;
+        sleep(Duration::from_millis(300)).await;
+        let r = limit(echo.read_value(CacheMode::Uncached)).await;
+        report.check(
+            "write without response",
+            w.is_ok() && r.as_deref() == Ok(b"no-response"),
+            (w, r),
+        );
+
+        let r = limit(refused.read_value(CacheMode::Uncached)).await;
+        report.check(
+            "refused read",
+            matches!(&r, Err(err) if err.contains("ReadNotPermitted")),
+            r,
+        );
+        let r = limit(refused.write_value(WriteType::WithResponse, b"x")).await;
+        report.check(
+            "refused write",
+            matches!(&r, Err(err) if err.contains("WriteNotPermitted")),
+            r,
+        );
+    }
+
+    async fn test_notifications(
+        report: &mut Report, events: &mut (impl Stream<Item = Event> + Unpin),
+        characteristics: &[Characteristic],
+    ) {
+        let read = find(characteristics, READ);
+        for (name, uuid, min_values) in [("notify", NOTIFY, 20), ("indicate", INDICATE, 4)] {
+            let characteristic = find(characteristics, uuid);
+            report.check_ok(
+                &format!("{name}: subscribe"),
+                limit(characteristic.subscribe()).await,
+            );
+
+            let mut values = vec![];
+            let end = Instant::now() + Duration::from_secs(5);
+            while let Ok(Some(event)) =
+                timeout(end.saturating_duration_since(Instant::now()), events.next()).await
+            {
+                match event {
+                    Event::ServiceGattCharacteristicValueNotify {
+                        characteristic: source,
+                        value,
+                        ..
+                    } if source == characteristic => values.push(read_counter(&value)),
+                    _ => {}
+                }
+            }
+            report.check(
+                &format!("{name}: values in order without gaps"),
+                values.len() >= min_values && counts_from_zero(&values),
+                &values,
+            );
+
+            report.check_ok(
+                &format!("{name}: read another characteristic while subscribed"),
+                limit(read.read_value(CacheMode::Uncached)).await,
+            );
+            report.check_ok(
+                &format!("{name}: unsubscribe"),
+                limit(characteristic.unsubscribe()).await,
+            );
+            sleep(Duration::from_millis(500)).await;
+            drain(events).await;
+            let notified = timeout(Duration::from_secs(2), async {
+                while let Some(event) = events.next().await {
+                    if matches!(event, Event::ServiceGattCharacteristicValueNotify { .. }) {
+                        break;
+                    }
+                }
+            })
+            .await
+            .is_ok();
+            report.check(&format!("{name}: stops after unsubscribing"), !notified, ());
+        }
+    }
+
+    async fn check_descriptor(
+        report: &mut Report, name: &str, characteristic: &Characteristic, uuid: Uuid,
+        expected: &[u8],
+    ) {
+        let descriptors = characteristic.descriptors().unwrap_or_default();
+        match descriptors.iter().find(|d| d.uuid().ok() == Some(uuid)) {
+            Some(descriptor) => {
+                let r = limit(descriptor.read_value(CacheMode::Uncached)).await;
+                report.check(name, r.as_deref() == Ok(expected), r);
+            }
+            None => report.check(name, false, "descriptor not found"),
+        }
+    }
+
+    async fn test_descriptors(report: &mut Report, characteristics: &[Characteristic]) {
+        let echo = find(characteristics, ECHO);
+        let notify = find(characteristics, NOTIFY);
+        let indicate = find(characteristics, INDICATE);
+
+        report.check_ok("subscribe", limit(notify.subscribe()).await);
+        for characteristic in [&echo, &notify, &indicate] {
+            report.check_ok(
+                "discover descriptors",
+                limit(characteristic.discover_descriptors()).await,
+            );
+        }
+        sleep(Duration::from_millis(300)).await;
+
+        check_descriptor(
+            report,
+            "string descriptor",
+            &echo,
+            USER_DESCRIPTION,
+            b"Echo value",
+        )
+        .await;
+        check_descriptor(
+            report,
+            "number descriptor",
+            &echo,
+            EXTENDED_PROPERTIES,
+            &[1, 0],
+        )
+        .await;
+        // Only one of these is subscribed, so confusing them gives the wrong value
+        let name = "same descriptor UUID, subscribed";
+        check_descriptor(report, name, &notify, CLIENT_CONFIGURATION, &[1, 0]).await;
+        let name = "same descriptor UUID, not subscribed";
+        check_descriptor(report, name, &indicate, CLIENT_CONFIGURATION, &[0, 0]).await;
+
+        report.check_ok("unsubscribe", limit(notify.unsubscribe()).await);
+    }
+
+    async fn test_overlapping_requests(
+        report: &mut Report, peripheral: &Peripheral, service: &Service,
+        characteristics: &[Characteristic],
+    ) {
+        let read = find(characteristics, READ);
+        let echo = find(characteristics, ECHO);
+        let indicate = find(characteristics, INDICATE);
+        let refused = find(characteristics, REFUSED);
+
+        macro_rules! check_overlapping {
+            ($name:literal, $a:expr, $b:expr) => {
+                report.check_both(
+                    concat!("overlapping ", $name),
+                    tokio::join!(limit($a), limit($b)),
+                )
+            };
+        }
+        check_overlapping!(
+            "reads of different characteristics",
+            read.read_value(CacheMode::Uncached),
+            echo.read_value(CacheMode::Uncached)
+        );
+        check_overlapping!(
+            "reads of one characteristic",
+            read.read_value(CacheMode::Uncached),
+            read.read_value(CacheMode::Uncached)
+        );
+        check_overlapping!(
+            "writes",
+            echo.write_value(WriteType::WithResponse, b"one"),
+            echo.write_value(WriteType::WithResponse, b"two")
+        );
+        check_overlapping!("RSSI reads", peripheral.read_rssi(), peripheral.read_rssi());
+        check_overlapping!(
+            "service discovery",
+            peripheral.discover_services(None),
+            peripheral.discover_services(None)
+        );
+        check_overlapping!(
+            "included service discovery",
+            service.discover_included_services(),
+            service.discover_included_services()
+        );
+        check_overlapping!(
+            "characteristic discovery",
+            service.discover_characteristics(),
+            service.discover_characteristics()
+        );
+        check_overlapping!(
+            "descriptor discovery",
+            echo.discover_descriptors(),
+            echo.discover_descriptors()
+        );
+        check_overlapping!("subscribes", indicate.subscribe(), indicate.subscribe());
+        check_overlapping!(
+            "unsubscribes",
+            indicate.unsubscribe(),
+            indicate.unsubscribe()
+        );
+
+        let (a, b) = tokio::join!(
+            limit(refused.write_value(WriteType::WithResponse, b"x")),
+            limit(echo.write_value(WriteType::WithResponse, b"y"))
+        );
+        report.check(
+            "overlapping refused and accepted writes",
+            a.is_err() && b.is_ok(),
+            (a, b),
+        );
+    }
+
+    /// Runs through everything from connecting to disconnecting. Returns early if
+    /// there's no point in continuing.
+    async fn test_connection(report: &mut Report, session: &Session, peripheral: &Peripheral) {
+        let mut events = Box::pin(session.peripheral_events(peripheral).unwrap());
+
+        let r = limit(peripheral.connect()).await;
+        let connected = r.is_ok();
+        report.check_ok("connect", r);
+        if !connected {
+            return;
+        }
+        let ok = wait_for(&mut events, |e| {
+            matches!(e, Event::PeripheralConnected { .. })
+        })
+        .await;
+        report.check("connected event", ok, ());
+        let r = limit(peripheral.read_rssi()).await;
+        report.check("read RSSI", matches!(r, Ok(-119..=-1)), r);
+
+        report.check_ok(
+            "discover services",
+            limit(peripheral.discover_services(None)).await,
+        );
+        let ok = wait_for(&mut events, |e| {
+            matches!(e, Event::PeripheralPrimaryGattServicesComplete { .. })
+        })
+        .await;
+        report.check("services complete event", ok, ());
+        let has_heart_rate = peripheral.service(HEART_RATE_SERVICE).is_some();
+        report.check("has heart rate service", has_heart_rate, ());
+        let Some(service) = peripheral.service(TEST_SERVICE) else {
+            report.check("has test service", false, ());
+            return;
+        };
+
+        report.check_ok(
+            "discover included services",
+            limit(service.discover_included_services()).await,
+        );
+        wait_for(&mut events, |e| {
+            matches!(e, Event::ServiceIncludedGattServicesComplete { .. })
+        })
+        .await;
+        let included: Vec<_> = service
+            .included_services()
+            .unwrap_or_default()
+            .iter()
+            .filter_map(|s| s.uuid().ok())
+            .collect();
+        report.check(
+            "included service",
+            included == [INCLUDED_SERVICE],
+            &included,
+        );
+
+        report.check_ok(
+            "discover characteristics",
+            limit(service.discover_characteristics()).await,
+        );
+        let ok = wait_for(&mut events, |e| {
+            matches!(e, Event::ServiceGattCharacteristicsComplete { .. })
+        })
+        .await;
+        report.check("characteristics complete event", ok, ());
+        let characteristics = service.characteristics().unwrap_or_default();
+        report.check(
+            "characteristic count",
+            characteristics.len() == 6,
+            characteristics.len(),
+        );
+        if characteristics.len() != 6 {
+            return;
+        }
+
+        test_values(report, &characteristics).await;
+        test_notifications(report, &mut events, &characteristics).await;
+        test_descriptors(report, &characteristics).await;
+        test_overlapping_requests(report, peripheral, &service, &characteristics).await;
+
+        // These are polled in order, so the others are in progress when disconnecting
+        let read = find(&characteristics, READ);
+        let echo = find(&characteristics, ECHO);
+        let indicate = find(&characteristics, INDICATE);
+        let (a, b, c, d, e, disconnected) = tokio::join!(
+            limit(read.read_value(CacheMode::Uncached)),
+            limit(echo.write_value(WriteType::WithResponse, b"z")),
+            limit(indicate.subscribe()),
+            limit(peripheral.discover_services(None)),
+            limit(peripheral.read_rssi()),
+            limit(peripheral.disconnect())
+        );
+        report.check_ok("disconnect", disconnected);
+        let pending = [a.map(drop), b, c, d, e.map(drop)];
+        let ok = pending.iter().all(|r| r != &Err(TIMED_OUT.to_string()));
+        report.check("pending requests finish on disconnect", ok, &pending);
+        let ok = wait_for(&mut events, |e| {
+            matches!(e, Event::PeripheralDisconnected { .. })
+        })
+        .await;
+        report.check("disconnected event", ok, ());
+        let r = limit(read.read_value(CacheMode::Uncached)).await;
+        report.check(
+            "stale characteristic",
+            matches!(&r, Err(err) if err.contains("InvalidStateReference")),
+            r,
+        );
+    }
+
+    async fn test_one(report: &mut Report, session: &Session, peripheral: &Peripheral) {
+        // The second time checks that reconnecting works
+        for round in 1..=2 {
+            println!("Connection {round}:");
+            test_connection(report, session, peripheral).await;
+        }
+
+        println!("Connection attempts:");
+        report.check_ok(
+            "disconnect when not connected",
+            limit(peripheral.disconnect()).await,
+        );
+        let results = tokio::join!(limit(peripheral.connect()), limit(peripheral.disconnect()));
+        report.check(
+            "cancel a connection attempt",
+            results.0 != Err(TIMED_OUT.to_string()) && results.1.is_ok(),
+            results,
+        );
+        report.check_both(
+            "overlapping connects",
+            tokio::join!(limit(peripheral.connect()), limit(peripheral.connect())),
+        );
+        report.check_ok("disconnect", limit(peripheral.disconnect()).await);
+    }
+
+    async fn test_two(report: &mut Report, session: &Session, a: &Peripheral, b: &Peripheral) {
+        let mut events = Box::pin(session.events().unwrap());
+
+        report.check_both(
+            "connect to both",
+            tokio::join!(limit(a.connect()), limit(b.connect())),
+        );
+        report.check_both(
+            "discover services on both",
+            tokio::join!(
+                limit(a.discover_services(None)),
+                limit(b.discover_services(None))
+            ),
+        );
+        sleep(Duration::from_millis(300)).await;
+        let (Some(service_a), Some(service_b)) = (a.service(TEST_SERVICE), b.service(TEST_SERVICE))
+        else {
+            report.check("both have the test service", false, ());
+            return;
+        };
+        report.check_both(
+            "discover characteristics on both",
+            tokio::join!(
+                limit(service_a.discover_characteristics()),
+                limit(service_b.discover_characteristics())
+            ),
+        );
+        sleep(Duration::from_millis(300)).await;
+        let characteristics_a = service_a.characteristics().unwrap_or_default();
+        let characteristics_b = service_b.characteristics().unwrap_or_default();
+        if characteristics_a.len() != 6 || characteristics_b.len() != 6 {
+            report.check("both have all characteristics", false, ());
+            return;
+        }
+
+        let echo_a = find(&characteristics_a, ECHO);
+        let echo_b = find(&characteristics_b, ECHO);
+        report.check_both(
+            "write to both",
+            tokio::join!(
+                limit(echo_a.write_value(WriteType::WithResponse, b"device A")),
+                limit(echo_b.write_value(WriteType::WithResponse, b"device B"))
+            ),
+        );
+        let (r_a, r_b) = tokio::join!(
+            limit(echo_a.read_value(CacheMode::Uncached)),
+            limit(echo_b.read_value(CacheMode::Uncached))
+        );
+        report.check(
+            "each has its own value",
+            r_a.as_deref() == Ok(b"device A") && r_b.as_deref() == Ok(b"device B"),
+            (r_a, r_b),
+        );
+
+        let notify_a = find(&characteristics_a, NOTIFY);
+        let notify_b = find(&characteristics_b, NOTIFY);
+        drain(&mut events).await;
+        report.check_both(
+            "subscribe to both",
+            tokio::join!(limit(notify_a.subscribe()), limit(notify_b.subscribe())),
+        );
+        let (mut values_a, mut values_b) = (vec![], vec![]);
+        let mut values_b_at_disconnect = None;
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(9) {
+            if values_b_at_disconnect.is_none() && start.elapsed() > Duration::from_secs(5) {
+                report.check_ok("disconnect only A", limit(a.disconnect()).await);
+                values_b_at_disconnect = Some(values_b.len());
+            }
+            if let Ok(Some(Event::ServiceGattCharacteristicValueNotify {
+                peripheral,
+                characteristic,
+                value,
+                ..
+            })) = timeout(Duration::from_millis(250), events.next()).await
+            {
+                if &peripheral == a && characteristic == notify_a {
+                    values_a.push(read_counter(&value));
+                } else if &peripheral == b && characteristic == notify_b {
+                    values_b.push(read_counter(&value));
+                }
+            }
+        }
+        for (name, values) in [("A", &values_a), ("B", &values_b)] {
+            report.check(
+                &format!("{name}: values in order without gaps"),
+                values.len() >= 20 && counts_from_zero(values),
+                values,
+            );
+        }
+        // Some of these may have been queued before disconnecting, but not this many
+        let after = values_b.len() - values_b_at_disconnect.unwrap_or(values_b.len());
+        report.check("B keeps notifying after A disconnects", after >= 12, after);
+        let r = limit(echo_b.read_value(CacheMode::Uncached)).await;
+        report.check("B is still readable", r.as_deref() == Ok(b"device B"), r);
+        report.check_ok("disconnect B", limit(b.disconnect()).await);
+    }
+
+    #[tokio::main]
+    pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
+        pretty_env_logger::formatted_builder()
+            .filter_level(log::LevelFilter::Error)
+            .parse_default_env()
+            .init();
+
+        let two = std::env::args().any(|arg| arg == "--two");
+        let needed = if two { 2 } else { 1 };
+
+        let session = SessionConfig::new().start().await?;
+        let found = find_peripherals(&session, needed).await?;
+        if found.len() < needed {
+            return Err(format!("Found {} of {needed} BlueyTest devices", found.len()).into());
+        }
+
+        let mut report = Report::default();
+        if two {
+            test_two(&mut report, &session, &found[0], &found[1]).await;
+        } else {
+            test_one(&mut report, &session, &found[0]).await;
+        }
+
+        println!("{} passed, {} failed", report.passed, report.failed);
+        if report.failed > 0 {
+            return Err("Some checks failed".into());
+        }
+        Ok(())
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    gatt_test::run()
+}
+
+#[cfg(target_arch = "wasm32")]
+fn main() {
+    println!("Example not currently supported for wasm");
+}
