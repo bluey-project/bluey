@@ -34,6 +34,7 @@ mod gatt_test {
     const INDICATE: Uuid = test_uuid(0x0006);
     const REFUSED: Uuid = test_uuid(0x0007);
     const INCLUDED_SERVICE: Uuid = test_uuid(0x0010);
+    const INCLUDED_READ: Uuid = test_uuid(0x0011);
 
     const fn test_uuid(n: u128) -> Uuid {
         Uuid::from_u128(0xB1E70000_5A3F_4DF6_B802_3D3011084818 | (n << 96))
@@ -374,6 +375,37 @@ mod gatt_test {
         );
     }
 
+    async fn test_included_service(
+        report: &mut Report, events: &mut (impl Stream<Item = Event> + Unpin), service: &Service,
+    ) {
+        report.check_ok(
+            "discover included service's characteristics",
+            limit(service.discover_characteristics()).await,
+        );
+        wait_for(events, |e| {
+            matches!(e, Event::ServiceGattCharacteristicsComplete { .. })
+        })
+        .await;
+        let characteristics = service.characteristics().unwrap_or_default();
+        let uuids: Vec<_> = characteristics
+            .iter()
+            .filter_map(|c| c.uuid().ok())
+            .collect();
+        report.check(
+            "included service's characteristics",
+            uuids == [INCLUDED_READ],
+            &uuids,
+        );
+        if let Some(characteristic) = characteristics.first() {
+            let r = limit(characteristic.read_value(CacheMode::Uncached)).await;
+            report.check(
+                "read included service's characteristic",
+                r.as_deref() == Ok(b"included"),
+                r,
+            );
+        }
+    }
+
     /// Runs through everything from connecting to disconnecting. Returns early if
     /// there's no point in continuing.
     async fn test_connection(report: &mut Report, session: &Session, peripheral: &Peripheral) {
@@ -417,9 +449,8 @@ mod gatt_test {
             matches!(e, Event::ServiceIncludedGattServicesComplete { .. })
         })
         .await;
-        let included: Vec<_> = service
-            .included_services()
-            .unwrap_or_default()
+        let included_services = service.included_services().unwrap_or_default();
+        let included: Vec<_> = included_services
             .iter()
             .filter_map(|s| s.uuid().ok())
             .collect();
@@ -428,6 +459,9 @@ mod gatt_test {
             included == [INCLUDED_SERVICE],
             &included,
         );
+        if let Some(included_service) = included_services.first() {
+            test_included_service(report, &mut events, included_service).await;
+        }
 
         report.check_ok(
             "discover characteristics",

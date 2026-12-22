@@ -694,6 +694,13 @@ define_class!(
                                 let included_service_uuid =
                                     Uuid::from_cbuuid(unsafe { &cb_included_service.UUID() });
                                 {
+                                    // Store the service so its characteristics can be discovered
+                                    let service_handle =
+                                        service_handle_for(&identifier, included_service_uuid);
+                                    dispatch_state
+                                        .services_by_handle
+                                        .insert(service_handle, cb_included_service.retain());
+
                                     // Send included service discovery event to bridge task
                                     let event = InternalEvent::IncludedServiceDiscovered {
                                         identifier: identifier.clone(),
