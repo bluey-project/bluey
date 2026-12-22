@@ -336,7 +336,14 @@ impl App {
     async fn wait_for<T>(
         &self, description: &str, check: impl Fn(&Snapshot) -> Option<T>,
     ) -> Result<T> {
-        timeout(Duration::from_secs(12), async {
+        self.wait_up_to(Duration::from_secs(12), description, check)
+            .await
+    }
+
+    async fn wait_up_to<T>(
+        &self, limit: Duration, description: &str, check: impl Fn(&Snapshot) -> Option<T>,
+    ) -> Result<T> {
+        timeout(limit, async {
             loop {
                 let logs = self
                     .device
@@ -454,6 +461,29 @@ impl App {
 
     pub async fn event(&self, expected: &str) -> Result<()> {
         self.occurrences(expected, 1).await
+    }
+
+    /// Wait for the GATT checks to finish, and fail if any of them did
+    pub async fn gatt_checks(&self) -> Result<()> {
+        let (failures, summary) = self
+            .wait_up_to(Duration::from_secs(140), "GATT checks", |s| {
+                let summary = s.events.iter().find(|e| e.starts_with("checked "))?;
+                let failures: Vec<_> = s
+                    .events
+                    .iter()
+                    .filter_map(|e| e.strip_prefix("check FAIL "))
+                    .map(str::to_owned)
+                    .collect();
+                Some((failures, summary.to_string()))
+            })
+            .await?;
+        println!("{summary}");
+        ensure!(
+            summary.ends_with("failed=0"),
+            "{summary}\n{}",
+            failures.join("\n")
+        );
+        Ok(())
     }
 
     pub async fn occurrences(&self, expected: &str, count: usize) -> Result<()> {

@@ -1194,6 +1194,14 @@ impl State {
                     if self.supports_select_peripheral {
                         self.select_device_button(ui, ble_tx);
                     }
+                    #[cfg(feature = "android-test")]
+                    {
+                        let button = ui.button("Run GATT Checks");
+                        self.controls.record("gatt-checks", &button);
+                        if button.clicked() {
+                            let _ = ble_tx.send(BleRequest::RunGattChecks);
+                        }
+                    }
                 });
             }
             BleState::Scanning => {

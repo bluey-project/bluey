@@ -14,7 +14,15 @@ use super::App;
 pub async fn with_heart_rate(
     app: &mut App, scenario: impl AsyncFnOnce(&mut App) -> Result<()>,
 ) -> Result<()> {
-    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/heart_rate.py");
+    with_peripheral("heart_rate.py", app, scenario).await
+}
+
+pub async fn with_peripheral(
+    fixture: &str, app: &mut App, scenario: impl AsyncFnOnce(&mut App) -> Result<()>,
+) -> Result<()> {
+    let script = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("fixtures")
+        .join(fixture);
     let mut child = Command::new("uv")
         .args(["run", "--python", "3.12"])
         .arg(script)
@@ -29,7 +37,9 @@ pub async fn with_heart_rate(
         .await
         .context("Bumble startup timed out")??;
     ensure!(
-        ready.as_deref() == Some("Advertising Bluey HRM"),
+        ready
+            .as_deref()
+            .is_some_and(|line| line.starts_with("Advertising ")),
         "Bumble failed to start: {ready:?}"
     );
     let result = scenario(app).await;

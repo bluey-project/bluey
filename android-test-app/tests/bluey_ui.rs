@@ -4,7 +4,7 @@ mod support;
 use anyhow::Result;
 use support::{
     App, Permissions,
-    bumble::with_heart_rate,
+    bumble::{with_heart_rate, with_peripheral},
     run,
 };
 
@@ -141,6 +141,20 @@ async fn bumble_gatt() -> Result<()> {
         app.link(&format!("disconnected {ADDRESS} None")).await?;
         app.control("scan").await?;
         Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+#[ignore = "requires Android SDK, NDK, an emulator with Netsim and uv"]
+async fn bumble_gatt_checks() -> Result<()> {
+    run("bumble_gatt_checks", Permissions::All, async |app| {
+        app.control("gatt-checks").await?;
+        with_peripheral("gatt_test.py", app, async |app| {
+            app.first_tap("gatt-checks").await?;
+            app.gatt_checks().await
+        })
+        .await
     })
     .await
 }

@@ -39,6 +39,8 @@ pub enum BleRequest {
     SubscribeGattCharacteristic(Characteristic),
     UnsubscribeGattCharacteristic(Characteristic),
     ReadGattDescriptor(Descriptor),
+    #[cfg(feature = "android-test")]
+    RunGattChecks,
 }
 
 #[derive(PartialEq, Eq, Hash, Clone, Copy)]
@@ -262,6 +264,20 @@ impl BleService {
                                 error!("Can only start scanning when idle");
                             }
                         },
+                        #[cfg(feature = "android-test")]
+                        BleRequest::RunGattChecks => {
+                            let result = crate::gatt_checks::run(&session, false, |line| {
+                                info!("BLUEY_TEST check {line}");
+                            })
+                            .await;
+                            match result {
+                                Ok(report) => info!(
+                                    "BLUEY_TEST checked passed={} failed={}",
+                                    report.passed, report.failed
+                                ),
+                                Err(err) => info!("BLUEY_TEST checked {err}"),
+                            }
+                        }
                         BleRequest::StopScanning => match state {
                             State::Scanning => {
                                 debug!("Stopping scanning...");

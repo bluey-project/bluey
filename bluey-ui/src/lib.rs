@@ -21,6 +21,9 @@ use android_activity::AndroidApp;
 
 #[cfg(feature = "android-test")]
 mod android_test;
+#[cfg(feature = "android-test")]
+#[path = "../../bluey/examples/gatt-test/checks.rs"]
+mod gatt_checks;
 mod ble;
 #[cfg(target_os = "ios")]
 mod ios;
