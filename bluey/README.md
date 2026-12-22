@@ -71,7 +71,7 @@ support return `Error::Unsupported`.
 | Property | Windows | macOS / iOS | Linux | Android | Web |
 |---|:---:|:---:|:---:|:---:|:---:|
 | Address | MAC | UUID | MAC | MAC | ID |
-| Address type (public or random) | ✅ | ❌ | ❌ | ✅<sup>1</sup> | ❌ |
+| Address type (public or random) | ✅ | ❌ | ✅ | ✅<sup>1</sup> | ❌ |
 | Name | ✅ | ✅ | ✅ | ✅ | ✅ |
 | Tx power | ✅ | ✅ | ✅ | ✅ | ❌ |
 | RSSI | ✅ | ✅ | ✅ | ✅ | ❌ |

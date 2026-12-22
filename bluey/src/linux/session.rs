@@ -27,7 +27,7 @@ use super::bearer::{Bearers, Bus};
 use crate::characteristic::{CharacteristicProperties, WriteType};
 use crate::session::{BackendSession, Filter, SessionConfig};
 use crate::{
-    linux, try_u64_from_mac48_str, Address, BackendEvent, BackendPeripheralProperty,
+    linux, try_u64_from_mac48_str, Address, AddressType, BackendEvent, BackendPeripheralProperty,
     CharacteristicHandle, DescriptorHandle, Error, GattError, PeripheralHandle, Result,
     ServiceHandle, MAC,
 };
@@ -431,6 +431,17 @@ impl LinuxSession {
     ) -> Result<()> {
         let backend_bus = self.inner.backend_bus.clone();
 
+        let address_type = match device.address_type().await {
+            Ok(bluer::AddressType::LePublic) => Some(AddressType::PublicMAC),
+            Ok(bluer::AddressType::LeRandom) => Some(AddressType::RandomMAC),
+            _ => None,
+        };
+        if let Some(address_type) = address_type {
+            let _ = backend_bus.send(BackendEvent::PeripheralPropertySet {
+                peripheral_handle,
+                property: BackendPeripheralProperty::AddressType(address_type),
+            });
+        }
         if let Ok(Some(name)) = device.name().await {
             let _ = backend_bus.send(BackendEvent::PeripheralPropertySet {
                 peripheral_handle,
