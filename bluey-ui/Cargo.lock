@@ -270,6 +270,8 @@ dependencies = [
  "bluer",
  "const_format",
  "dashmap",
+ "dbus",
+ "dbus-tokio",
  "dispatch2",
  "execute",
  "function_name",
