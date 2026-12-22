@@ -52,7 +52,8 @@ cargo test -p android-test-app permissions_revoked -- --ignored --nocapture
 - `bumble_gatt` starts scanning, then launches a virtual heart-rate monitor.
   It connects by address, browses services and characteristics by UUID and
   waits for two 72 bpm notifications. It unsubscribes and reads 87% battery
-  to check that the GATT queue still processes requests. Closing the fixture's
+  to check that the GATT queue still processes requests. It then reads a
+  characteristic of an included service. Closing the fixture's
   stdin requests a peer-initiated disconnect. The test checks that Bluey
   reports no error, restarts the peripheral at the same address, reconnects
   and reads the battery again.

@@ -29,6 +29,10 @@ const BATTERY_LEVEL: &str = "00002a19-0000-1000-8000-00805f9b34fb";
 const HEART_RATE: &str = "0000180d-0000-1000-8000-00805f9b34fb";
 const MEASUREMENT: &str = "00002a37-0000-1000-8000-00805f9b34fb";
 
+const INCLUDING: &str = "b1e70001-5a3f-4df6-b802-3d3011084818";
+const INCLUDED: &str = "0000fff0-0000-1000-8000-00805f9b34fb";
+const INCLUDED_VALUE: &str = "b1e70011-5a3f-4df6-b802-3d3011084818";
+
 async fn connect(app: &mut App) -> Result<()> {
     app.tap(&format!("connect:{ADDRESS}")).await?;
     app.link(&format!("connected {ADDRESS}")).await
@@ -71,7 +75,21 @@ async fn bumble_gatt() -> Result<()> {
             // neither callback left the Android GATT queue blocked.
             app.tap("peripheral").await?;
             read_battery(app, 1).await?;
-            app.screenshot("battery").await
+            app.screenshot("battery").await?;
+
+            app.tap("peripheral").await?;
+            app.select("services", &format!("service:{INCLUDING}"))
+                .await?;
+            app.select("included", &format!("included:{INCLUDED}"))
+                .await?;
+            app.select(
+                "characteristics",
+                &format!("characteristic:{INCLUDED_VALUE}"),
+            )
+            .await?;
+            app.tap("read").await?;
+            app.event(&format!("read {INCLUDED_VALUE} [42]")).await?;
+            app.screenshot("included").await
         })
         .await?;
 

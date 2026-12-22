@@ -7,7 +7,9 @@ import asyncio
 import sys
 
 from bumble import hci
+from bumble.core import UUID
 from bumble.device import Device
+from bumble.gatt import Characteristic, Service
 from bumble.profiles.battery_service import BatteryService
 from bumble.profiles.heart_rate_service import HeartRateService
 from bumble.transport import open_transport
@@ -23,6 +25,28 @@ async def main():
         )
         device.add_service(heart)
         device.add_service(BatteryService(lambda conn: 87))
+
+        # Bumble only supports including services with 16-bit UUIDs
+        included = Service(
+            UUID("FFF0"),
+            [
+                Characteristic(
+                    UUID("B1E70011-5A3F-4DF6-B802-3D3011084818"),
+                    Characteristic.Properties.READ,
+                    Characteristic.READABLE,
+                    bytes([42]),
+                )
+            ],
+            primary=False,
+        )
+        device.add_service(included)
+        device.add_service(
+            Service(
+                UUID("B1E70001-5A3F-4DF6-B802-3D3011084818"),
+                [],
+                included_services=[included],
+            )
+        )
 
         await device.power_on()
         # LE flags, complete 16-bit UUID list (Heart Rate, Battery), local name.

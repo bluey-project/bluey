@@ -884,35 +884,27 @@ impl State {
         let mut newly_selected_service = None;
 
         if state.included.len() > 0 {
-            egui::CollapsingHeader::new("Included Services").show(ui, |ui| {
+            let _header = egui::CollapsingHeader::new("Included Services").show(ui, |ui| {
                 for service in state.included.iter() {
                     if let Ok(uuid) = service.uuid() {
-                        if let Some(service_info) = SERVICE_UUIDS.get(&uuid) {
-                            if ui
-                                .selectable_value(
-                                    &mut newly_selected_service,
-                                    Some(service.clone()),
-                                    &service_info.name,
-                                )
-                                .changed()
-                            {
-                                newly_selected_service = Some(service.clone());
-                            }
-                        } else {
-                            if ui
-                                .selectable_value(
-                                    &mut newly_selected_service,
-                                    Some(service.clone()),
-                                    uuid.to_string(),
-                                )
-                                .changed()
-                            {
-                                newly_selected_service = Some(service.clone());
-                            }
-                        }
+                        let label = SERVICE_UUIDS
+                            .get(&uuid)
+                            .map(|info| info.name.clone())
+                            .unwrap_or_else(|| uuid.to_string());
+                        let _row = ui.selectable_value(
+                            &mut newly_selected_service,
+                            Some(service.clone()),
+                            label,
+                        );
+                        #[cfg(feature = "android-test")]
+                        self.controls.record(format!("included:{uuid}"), &_row);
                     }
                 }
             });
+            #[cfg(feature = "android-test")]
+            if _header.openness == 0.0 {
+                self.controls.record("included", &_header.header_response);
+            }
         }
 
         let mut newly_selected_characteristic = None;
