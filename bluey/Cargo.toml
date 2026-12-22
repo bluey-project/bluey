@@ -80,14 +80,14 @@ objc2-core-bluetooth = { version = "0.3.1", features = [ "dispatch2" ] }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 uuid = { workspace = true, features = ["js"] }
-js-sys = "0.3"
-wasm-bindgen = "0.2"
+js-sys = "0.3.107"
+wasm-bindgen = "0.2.130"
 wasm-bindgen-futures = "0.4"
 tokio = { version = "1", features = ["sync", "macros"] }
 tokio-stream = { version = "0.1", features = ["sync"] }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies.web-sys]
-version = "0.3"
+version = "0.3.107"
 features = [
   "console",
   "Event",
@@ -103,6 +103,7 @@ features = [
   "BluetoothRemoteGattService",
   "BluetoothRemoteGattDescriptor",
   "BluetoothCharacteristicProperties",
+  "DomException",
 ]
 
 [dev-dependencies]

@@ -1,17 +1,21 @@
 use std::collections::HashMap;
+use std::future::Future;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
 
 use async_trait::async_trait;
 use dashmap::DashMap;
-use js_sys::{DataView, Object, Promise, Uint8Array};
+use futures::future::{select, Either};
+use js_sys::{DataView, JsString, Object, Promise, Uint8Array};
+use tokio::sync::{mpsc, watch};
+use wasm_bindgen::convert::FromWasmAbi;
 use wasm_bindgen::prelude::*;
 use wasm_bindgen::{JsCast, JsValue};
 use wasm_bindgen_futures::JsFuture;
 use web_sys::{
     Bluetooth, BluetoothDevice, BluetoothLeScanFilterInit, BluetoothRemoteGattCharacteristic,
     BluetoothRemoteGattDescriptor, BluetoothRemoteGattServer, BluetoothRemoteGattService,
-    Navigator, RequestDeviceOptions, Window,
+    DomException, EventTarget, RequestDeviceOptions,
 };
 
 use uuid::Uuid;
@@ -20,31 +24,84 @@ use crate::characteristic::{CharacteristicProperties, WriteType};
 use crate::session::{BackendSession, Filter, SessionConfig};
 use crate::{
     Address, BackendEvent, BackendPeripheralProperty, CharacteristicHandle, DescriptorHandle,
-    Error, PeripheralHandle, Result, ServiceHandle,
+    Error, GattError, PeripheralHandle, Result, ServiceHandle,
 };
 
+/// A listener that's removed when dropped.
 #[derive(Debug)]
-struct DeviceState {
-    device: BluetoothDevice,
-    server: Option<BluetoothRemoteGattServer>,
+struct EventListener {
+    target: EventTarget,
+    name: &'static str,
+    closure: Closure<dyn FnMut(web_sys::Event)>,
+}
+
+impl EventListener {
+    fn new(
+        target: &EventTarget, name: &'static str, callback: impl FnMut(web_sys::Event) + 'static,
+    ) -> Result<Self> {
+        let closure = Closure::wrap(Box::new(callback) as Box<dyn FnMut(web_sys::Event)>);
+        target.add_event_listener_with_callback(name, closure.as_ref().unchecked_ref())?;
+        Ok(Self {
+            target: target.clone(),
+            name,
+            closure,
+        })
+    }
+}
+
+impl Drop for EventListener {
+    fn drop(&mut self) {
+        let _ = self
+            .target
+            .remove_event_listener_with_callback(self.name, self.closure.as_ref().unchecked_ref());
+    }
+}
+
+/// State that only lasts as long as a connection
+#[derive(Debug, Default)]
+struct Connection {
+    is_connected: bool,
     services: HashMap<ServiceHandle, BluetoothRemoteGattService>,
     characteristics: HashMap<CharacteristicHandle, BluetoothRemoteGattCharacteristic>,
     descriptors: HashMap<DescriptorHandle, BluetoothRemoteGattDescriptor>,
+    subscriptions: HashMap<CharacteristicHandle, EventListener>,
 }
+
+#[derive(Debug)]
+struct Device {
+    handle: PeripheralHandle,
+    device: BluetoothDevice,
+    backend_bus: mpsc::UnboundedSender<BackendEvent>,
+
+    // There's only one thread, so waiting for a lock that's held by a suspended future would hang
+    // the page. This must never be held across an await.
+    connection: Mutex<Connection>,
+
+    // Browsers reject overlapping GATT operations, so this makes them wait for each other. It's
+    // an async lock, and isn't needed to connect or disconnect.
+    operation: tokio::sync::Mutex<()>,
+
+    // Browsers also fail overlapping attempts to connect
+    connect: tokio::sync::Mutex<()>,
+
+    // Changes each time the device disconnects, or a connection attempt is cancelled
+    disconnects: watch::Sender<u32>,
+
+    disconnect_listener: Mutex<Option<EventListener>>,
+}
+
 /// Safety: The web backend is only supported on the wasm32 target which is single-threaded.
 #[cfg(target_arch = "wasm32")]
-unsafe impl Send for DeviceState {}
+unsafe impl Send for Device {}
 #[cfg(target_arch = "wasm32")]
-unsafe impl Sync for DeviceState {}
+unsafe impl Sync for Device {}
 
 #[derive(Debug)]
 pub(crate) struct WebSessionInner {
-    backend_bus: tokio::sync::mpsc::UnboundedSender<BackendEvent>,
+    backend_bus: mpsc::UnboundedSender<BackendEvent>,
     next_peripheral_handle: AtomicU32,
-    next_service_handle: AtomicU32,
-    next_characteristic_handle: AtomicU32,
-    next_descriptor_handle: AtomicU32,
-    devices: DashMap<PeripheralHandle, DeviceState>,
+    next_attribute_handle: AtomicU32,
+    devices: DashMap<PeripheralHandle, Arc<Device>>,
 }
 
 #[derive(Debug, Clone)]
@@ -58,6 +115,45 @@ impl From<JsValue> for Error {
     }
 }
 
+fn exception_name(value: &JsValue) -> Option<String> {
+    value.dyn_ref::<DomException>().map(|e| e.name())
+}
+
+/// Browsers report that there aren't any attributes as an error
+fn empty_if_not_found<T>(result: std::result::Result<Vec<T>, JsValue>) -> Result<Vec<T>> {
+    match result {
+        Err(err) if exception_name(&err).as_deref() == Some("NotFoundError") => Ok(vec![]),
+        result => result.map_err(|err| map_gatt_error(err, GattError::Unsupported)),
+    }
+}
+
+/// `refused` is the error to report if the peripheral doesn't permit the operation.
+fn map_gatt_error(value: JsValue, refused: GattError) -> Error {
+    let Some(exception) = value.dyn_ref::<DomException>() else {
+        return value.into();
+    };
+    log::debug!(
+        "GATT operation failed: {}: {}",
+        exception.name(),
+        exception.message()
+    );
+    match exception.name().as_str() {
+        // The specification has a single error for both of these, so the message is the only
+        // way to tell them apart.
+        "NotSupportedError" if { exception.message().to_lowercase().contains("not permitted") } => {
+            refused.into()
+        }
+        // Chrome on macOS doesn't say why the peripheral returned an error
+        "NotSupportedError" if exception.message().contains("unknown reason") => {
+            GattError::GeneralFailure(exception.message()).into()
+        }
+        "NotSupportedError" => GattError::Unsupported.into(),
+        "SecurityError" => Error::PeripheralAccessDenied,
+        "InvalidStateError" => Error::InvalidStateReference,
+        name => Error::Other(anyhow::anyhow!("{name}: {}", exception.message())),
+    }
+}
+
 fn read_bytes(value: DataView) -> Vec<u8> {
     Uint8Array::new_with_byte_offset_and_length(
         &value.buffer(),
@@ -67,16 +163,112 @@ fn read_bytes(value: DataView) -> Vec<u8> {
     .to_vec()
 }
 
+fn parse_uuid(uuid: &str) -> Uuid {
+    Uuid::parse_str(uuid).unwrap_or_default()
+}
+
+/// Finds the handle for an object that was already discovered, or adds it.
+fn index<H: Copy + Eq + std::hash::Hash, T: AsRef<JsValue>>(
+    objects: &mut HashMap<H, T>, object: T, new_handle: impl FnOnce() -> H,
+) -> H {
+    let existing = objects
+        .iter()
+        .find(|(_, known)| Object::is((*known).as_ref(), object.as_ref()));
+    if let Some((handle, _)) = existing {
+        return *handle;
+    }
+    let handle = new_handle();
+    objects.insert(handle, object);
+    handle
+}
+
+impl Device {
+    fn connection(&self) -> MutexGuard<'_, Connection> {
+        self.connection.lock().unwrap()
+    }
+
+    fn server(&self) -> Result<BluetoothRemoteGattServer> {
+        self.device.gatt().ok_or(Error::PeripheralAccessDenied)
+    }
+
+    fn service(&self, handle: ServiceHandle) -> Result<BluetoothRemoteGattService> {
+        let connection = self.connection();
+        let service = connection.services.get(&handle);
+        service.cloned().ok_or(Error::InvalidStateReference)
+    }
+
+    fn characteristic(
+        &self, handle: CharacteristicHandle,
+    ) -> Result<BluetoothRemoteGattCharacteristic> {
+        let connection = self.connection();
+        let characteristic = connection.characteristics.get(&handle);
+        characteristic.cloned().ok_or(Error::InvalidStateReference)
+    }
+
+    fn descriptor(&self, handle: DescriptorHandle) -> Result<BluetoothRemoteGattDescriptor> {
+        let connection = self.connection();
+        let descriptor = connection.descriptors.get(&handle);
+        descriptor.cloned().ok_or(Error::InvalidStateReference)
+    }
+
+    /// Runs a future, giving up if the device disconnects
+    async fn until_disconnected<T>(&self, future: impl Future<Output = T>) -> Option<T> {
+        let mut disconnects = self.disconnects.subscribe();
+        let future = std::pin::pin!(future);
+        let disconnected = std::pin::pin!(disconnects.changed());
+        match select(future, disconnected).await {
+            Either::Left((result, _)) => Some(result),
+            Either::Right(_) => None,
+        }
+    }
+
+    /// Performs a GATT operation once any others have finished.
+    async fn gatt_operation<T: FromWasmAbi + 'static>(
+        &self, start: impl FnOnce() -> std::result::Result<Promise<T>, JsValue>,
+    ) -> Result<std::result::Result<T, JsValue>> {
+        if !self.connection().is_connected {
+            return Err(Error::PeripheralUnreachable);
+        }
+        let operation = async {
+            let _guard = self.operation.lock().await;
+            JsFuture::from(start()?).await
+        };
+        self.until_disconnected(operation)
+            .await
+            // The operation can fail just before we're told about a disconnect
+            .filter(|result| result.is_ok() || self.server().is_ok_and(|s| s.connected()))
+            .ok_or(Error::PeripheralUnreachable)
+    }
+
+    /// Updates our state after a disconnect. This does nothing if already disconnected.
+    fn on_disconnected(&self) {
+        let connection = std::mem::take(&mut *self.connection());
+        self.disconnects.send_modify(|count| *count += 1);
+        if connection.is_connected {
+            let _ = self.backend_bus.send(BackendEvent::PeripheralDisconnected {
+                peripheral_handle: self.handle,
+                error: None,
+            });
+        }
+    }
+
+    fn disconnect(&self) {
+        // This also cancels a pending connection attempt
+        if let Ok(server) = self.server() {
+            server.disconnect();
+        }
+        self.on_disconnected();
+    }
+}
+
 impl WebSession {
     pub fn new(
-        config: &SessionConfig<'_>, backend_bus: tokio::sync::mpsc::UnboundedSender<BackendEvent>,
+        _config: &SessionConfig<'_>, backend_bus: mpsc::UnboundedSender<BackendEvent>,
     ) -> Result<Self> {
         let inner = WebSessionInner {
             backend_bus,
             next_peripheral_handle: AtomicU32::new(1),
-            next_service_handle: AtomicU32::new(1),
-            next_characteristic_handle: AtomicU32::new(1),
-            next_descriptor_handle: AtomicU32::new(1),
+            next_attribute_handle: AtomicU32::new(1),
             devices: DashMap::new(),
         };
 
@@ -86,11 +278,112 @@ impl WebSession {
     }
 
     fn get_bluetooth_api() -> Result<Bluetooth> {
-        let window: Window = web_sys::window().ok_or(Error::Unsupported)?;
-        let navigator: Navigator = window.navigator();
-        let bluetooth: Bluetooth = navigator.bluetooth().ok_or(Error::Unsupported)?;
-        Ok(bluetooth)
+        let window = web_sys::window().ok_or(Error::Unsupported)?;
+        window.navigator().bluetooth().ok_or(Error::Unsupported)
     }
+
+    fn send(&self, event: BackendEvent) {
+        let _ = self.inner.backend_bus.send(event);
+    }
+
+    fn new_attribute_handle(&self) -> u32 {
+        self.inner
+            .next_attribute_handle
+            .fetch_add(1, Ordering::SeqCst)
+    }
+
+    // This doesn't return a reference into the map since that would hold a lock
+    fn device(&self, peripheral_handle: PeripheralHandle) -> Result<Arc<Device>> {
+        self.inner
+            .devices
+            .get(&peripheral_handle)
+            .map(|device| device.clone())
+            .ok_or(Error::InvalidStateReference)
+    }
+
+    fn device_from_js(&self, js_device: BluetoothDevice) -> Result<Arc<Device>> {
+        let id = js_device.id();
+        let known = self
+            .inner
+            .devices
+            .iter()
+            .find(|device| device.device.id() == id)
+            .map(|device| device.clone());
+        if let Some(device) = known {
+            return Ok(device);
+        }
+
+        let peripheral_handle = PeripheralHandle(
+            self.inner
+                .next_peripheral_handle
+                .fetch_add(1, Ordering::SeqCst),
+        );
+        let device = Arc::new(Device {
+            handle: peripheral_handle,
+            device: js_device,
+            backend_bus: self.inner.backend_bus.clone(),
+            connection: Mutex::new(Connection::default()),
+            operation: tokio::sync::Mutex::new(()),
+            connect: tokio::sync::Mutex::new(()),
+            disconnects: watch::channel(0).0,
+            disconnect_listener: Mutex::new(None),
+        });
+        let weak_device: Weak<Device> = Arc::downgrade(&device);
+        let listener =
+            EventListener::new(&device.device, "gattserverdisconnected", move |_event| {
+                if let Some(device) = weak_device.upgrade() {
+                    device.on_disconnected();
+                }
+            })?;
+        *device.disconnect_listener.lock().unwrap() = Some(listener);
+        self.inner.devices.insert(peripheral_handle, device.clone());
+
+        self.send(BackendEvent::PeripheralFound { peripheral_handle });
+        self.send(BackendEvent::PeripheralPropertySet {
+            peripheral_handle,
+            property: BackendPeripheralProperty::Address(Address::String(id)),
+        });
+        if let Some(name) = device.device.name() {
+            self.send(BackendEvent::PeripheralPropertySet {
+                peripheral_handle,
+                property: BackendPeripheralProperty::Name(name),
+            });
+        }
+        Ok(device)
+    }
+}
+
+fn characteristic_properties(
+    characteristic: &BluetoothRemoteGattCharacteristic,
+) -> CharacteristicProperties {
+    let from = characteristic.properties();
+    let mut properties = CharacteristicProperties::NONE;
+    for (is_set, property) in [
+        (from.broadcast(), CharacteristicProperties::BROADCAST),
+        (from.read(), CharacteristicProperties::READ),
+        (
+            from.write_without_response(),
+            CharacteristicProperties::WRITE_WITHOUT_RESPONSE,
+        ),
+        (from.write(), CharacteristicProperties::WRITE),
+        (from.notify(), CharacteristicProperties::NOTIFY),
+        (from.indicate(), CharacteristicProperties::INDICATE),
+        (
+            from.authenticated_signed_writes(),
+            CharacteristicProperties::AUTHENTICATED_SIGNED_WRITES,
+        ),
+        (
+            from.reliable_write(),
+            CharacteristicProperties::RELIABLE_WRITES,
+        ),
+        (
+            from.writable_auxiliaries(),
+            CharacteristicProperties::WRITABLE_AUXILIARIES,
+        ),
+    ] {
+        properties.set(property, is_set);
+    }
+    properties
 }
 
 #[async_trait(?Send)]
@@ -113,7 +406,7 @@ impl BackendSession for WebSession {
         true
     }
 
-    async fn start_scanning(&self, filter: &Filter) -> Result<()> {
+    async fn start_scanning(&self, _filter: &Filter) -> Result<()> {
         Err(Error::Unsupported)
     }
     async fn stop_scanning(&self) -> Result<()> {
@@ -138,149 +431,75 @@ impl BackendSession for WebSession {
                 .collect::<Vec<_>>();
             options.set_filters(&filters);
         }
+        let optional_services = filter
+            .optional_service_uuids
+            .iter()
+            .map(|uuid| uuid.to_string().into())
+            .collect::<Vec<JsString>>();
+        options.set_optional_services(&optional_services);
 
-        let device = JsFuture::from(bluetooth.request_device(&options)).await?;
-        let id = device.id();
-        let name = device.name();
-
-        let peripheral_id = self
-            .inner
-            .next_peripheral_handle
-            .fetch_add(1, Ordering::SeqCst);
-        let peripheral_handle = PeripheralHandle(peripheral_id);
-
-        // Store device state
-        let device_ref = DeviceState {
-            device: device.clone(),
-            server: None,
-            services: HashMap::new(),
-            characteristics: HashMap::new(),
-            descriptors: HashMap::new(),
-        };
-        self.inner.devices.insert(peripheral_handle, device_ref);
-
-        web_sys::console::log_1(
-            &format!(
-                "Web backend: Sending PeripheralFound for handle {:?}",
-                peripheral_handle
-            )
-            .into(),
-        );
-        let _ = self
-            .inner
-            .backend_bus
-            .send(BackendEvent::PeripheralFound { peripheral_handle });
-
-        web_sys::console::log_1(
-            &format!(
-                "Web backend: Sending address property for handle {:?}",
-                peripheral_handle
-            )
-            .into(),
-        );
-        let _ = self
-            .inner
-            .backend_bus
-            .send(BackendEvent::PeripheralPropertySet {
-                peripheral_handle,
-                property: BackendPeripheralProperty::Address(Address::String(id)),
-            });
-        if let Some(name) = name {
-            web_sys::console::log_1(
-                &format!(
-                    "Web backend: Sending name property for handle {:?}",
-                    peripheral_handle
-                )
-                .into(),
-            );
-            let _ = self
-                .inner
-                .backend_bus
-                .send(BackendEvent::PeripheralPropertySet {
-                    peripheral_handle,
-                    property: BackendPeripheralProperty::Name(name),
+        let js_device = match JsFuture::from(bluetooth.request_device(&options)).await {
+            Ok(device) => device,
+            Err(err) => {
+                // Browsers use the same error if there's no Bluetooth adapter
+                let cancelled = err.dyn_ref::<DomException>().is_some_and(|e| {
+                    e.name() == "NotFoundError" && e.message().to_lowercase().contains("cancel")
                 });
-        }
+                if cancelled {
+                    self.send(BackendEvent::PeripheralSelectionCancelled);
+                    return Ok(());
+                }
+                return Err(err.into());
+            }
+        };
 
-        let _ = self
-            .inner
-            .backend_bus
-            .send(BackendEvent::PeripheralSelected { peripheral_handle });
+        let device = self.device_from_js(js_device)?;
+        self.send(BackendEvent::PeripheralSelected {
+            peripheral_handle: device.handle,
+        });
         Ok(())
     }
 
-    fn declare_peripheral(&self, address: Address, name: String) -> Result<PeripheralHandle> {
+    fn declare_peripheral(&self, _address: Address, _name: String) -> Result<PeripheralHandle> {
         Err(Error::Unsupported)
     }
 
     async fn peripheral_connect(&self, peripheral_handle: PeripheralHandle) -> Result<()> {
-        let mut device_ref = self
-            .inner
-            .devices
-            .get_mut(&peripheral_handle)
-            .ok_or(Error::InvalidStateReference)?;
-
-        let gatt_promise = device_ref.device.gatt().unwrap().connect();
-        let server_js = JsFuture::from(gatt_promise).await?;
-        let server: BluetoothRemoteGattServer = server_js.into();
-
-        device_ref.server = Some(server);
-
-        web_sys::console::log_1(
-            &format!(
-                "Web backend: Sending PeripheralConnected for handle {:?}",
-                peripheral_handle
-            )
-            .into(),
-        );
-        let _ = self
-            .inner
-            .backend_bus
-            .send(BackendEvent::PeripheralConnected { peripheral_handle });
-
-        Ok(())
-    }
-    async fn peripheral_disconnect(&self, peripheral_handle: PeripheralHandle) -> Result<()> {
-        let mut device_ref = self
-            .inner
-            .devices
-            .get_mut(&peripheral_handle)
-            .ok_or(Error::InvalidStateReference)?;
-
-        if let Some(server) = &device_ref.server {
-            server.disconnect();
+        let device = self.device(peripheral_handle)?;
+        let server = device.server()?;
+        let connect = async {
+            let _guard = device.connect.lock().await;
+            if device.connection().is_connected {
+                return Ok(());
+            }
+            JsFuture::from(server.connect()).await?;
+            device.connection().is_connected = true;
+            self.send(BackendEvent::PeripheralConnected { peripheral_handle });
+            Ok(())
+        };
+        match device.until_disconnected(connect).await {
+            Some(Ok(())) => Ok(()),
+            Some(Err(err)) if exception_name(&err).as_deref() != Some("AbortError") => {
+                Err(map_gatt_error(err, GattError::Unsupported))
+            }
+            _ => Err(Error::Other(anyhow::anyhow!(
+                "Connection request was cancelled"
+            ))),
         }
+    }
 
-        // Clear GATT state
-        device_ref.server = None;
-        device_ref.services.clear();
-        device_ref.characteristics.clear();
-        device_ref.descriptors.clear();
-
-        let _ = self
-            .inner
-            .backend_bus
-            .send(BackendEvent::PeripheralDisconnected {
-                peripheral_handle,
-                error: None,
-            });
-
+    async fn peripheral_disconnect(&self, peripheral_handle: PeripheralHandle) -> Result<()> {
+        self.device(peripheral_handle)?.disconnect();
         Ok(())
     }
 
     fn peripheral_drop_gatt_state(&self, peripheral_handle: PeripheralHandle) {
-        if let Some(mut device_ref) = self.inner.devices.get_mut(&peripheral_handle) {
-            if let Some(server) = &device_ref.server {
-                server.disconnect();
-            }
-            device_ref.server = None;
-            device_ref.services.clear();
-            device_ref.characteristics.clear();
-            device_ref.descriptors.clear();
+        if let Ok(device) = self.device(peripheral_handle) {
+            device.disconnect();
         }
     }
 
-    async fn peripheral_read_rssi(&self, peripheral_handle: PeripheralHandle) -> Result<i16> {
+    async fn peripheral_read_rssi(&self, _peripheral_handle: PeripheralHandle) -> Result<i16> {
         // Web Bluetooth API doesn't provide RSSI reading after connection
         Err(Error::Unsupported)
     }
@@ -288,533 +507,181 @@ impl BackendSession for WebSession {
     async fn peripheral_discover_gatt_services(
         &self, peripheral_handle: PeripheralHandle, of_interest_hint: Option<Vec<Uuid>>,
     ) -> Result<()> {
-        let server = {
-            let device_ref = self
-                .inner
-                .devices
-                .get(&peripheral_handle)
-                .ok_or(Error::InvalidStateReference)?;
-            device_ref
-                .server
-                .as_ref()
-                .ok_or(Error::PeripheralUnreachable)?
-                .clone()
-        };
-
-        let services = match of_interest_hint.as_deref() {
-            Some([uuid]) => server.get_primary_services_with_str(&uuid.to_string()),
-            _ => server.get_primary_services(),
-        };
-        for service in JsFuture::from(services).await?.iter() {
-            let service_handle = ServiceHandle(
-                self.inner
-                    .next_service_handle
-                    .fetch_add(1, Ordering::SeqCst),
-            );
-
-            let uuid_str = service.uuid();
-            let uuid = Uuid::parse_str(&uuid_str).unwrap_or_default();
-
-            if let Some(mut device_ref) = self.inner.devices.get_mut(&peripheral_handle) {
-                device_ref.services.insert(service_handle, service);
-            }
-
-            let _ = self.inner.backend_bus.send(BackendEvent::GattService {
+        let device = self.device(peripheral_handle)?;
+        let server = device.server()?;
+        let services = device
+            .gatt_operation(|| {
+                Ok(match of_interest_hint.as_deref() {
+                    Some([uuid]) => server.get_primary_services_with_str(&uuid.to_string()),
+                    _ => server.get_primary_services(),
+                })
+            })
+            .await?;
+        for service in empty_if_not_found(services.map(|s| s.iter().collect()))? {
+            let uuid = parse_uuid(&service.uuid());
+            let service_handle = index(&mut device.connection().services, service, || {
+                ServiceHandle(self.new_attribute_handle())
+            });
+            self.send(BackendEvent::GattService {
                 peripheral_handle,
                 service_handle,
                 uuid,
             });
         }
-
-        let _ = self
-            .inner
-            .backend_bus
-            .send(BackendEvent::GattServicesComplete {
-                peripheral_handle,
-                error: None,
-            });
-
+        self.send(BackendEvent::GattServicesComplete {
+            peripheral_handle,
+            error: None,
+        });
         Ok(())
     }
+
     async fn gatt_service_discover_includes(
         &self, peripheral_handle: PeripheralHandle, service_handle: ServiceHandle,
     ) -> Result<()> {
-        // Web Bluetooth API doesn't support included services discovery
-        let _ = self
-            .inner
-            .backend_bus
-            .send(BackendEvent::GattIncludedServicesComplete {
-                peripheral_handle,
-                service_handle,
-                error: None,
-            });
+        // Browsers don't support included services discovery
+        self.send(BackendEvent::GattIncludedServicesComplete {
+            peripheral_handle,
+            service_handle,
+            error: None,
+        });
         Ok(())
     }
+
     async fn gatt_service_discover_characteristics(
         &self, peripheral_handle: PeripheralHandle, service_handle: ServiceHandle,
     ) -> Result<()> {
-        let mut device_ref = self
-            .inner
-            .devices
-            .get_mut(&peripheral_handle)
-            .ok_or(Error::InvalidStateReference)?;
-
-        let service = device_ref
-            .services
-            .get(&service_handle)
-            .ok_or(Error::InvalidStateReference)?
-            .clone();
-
-        let characteristics_promise = service.get_characteristics();
-        for characteristic in JsFuture::from(characteristics_promise).await?.iter() {
-            let characteristic_handle = CharacteristicHandle(
-                self.inner
-                    .next_characteristic_handle
-                    .fetch_add(1, Ordering::SeqCst),
+        let device = self.device(peripheral_handle)?;
+        let service = device.service(service_handle)?;
+        let characteristics = device
+            .gatt_operation(|| Ok(service.get_characteristics()))
+            .await?;
+        for characteristic in empty_if_not_found(characteristics.map(|c| c.iter().collect()))? {
+            let uuid = parse_uuid(&characteristic.uuid());
+            let properties = characteristic_properties(&characteristic);
+            let characteristic_handle = index(
+                &mut device.connection().characteristics,
+                characteristic,
+                || CharacteristicHandle(self.new_attribute_handle()),
             );
-
-            let uuid_str = characteristic.uuid();
-            let uuid = Uuid::parse_str(&uuid_str).unwrap_or_default();
-
-            // Convert Web Bluetooth properties to our properties
-            let properties_obj = characteristic.properties();
-            let mut properties = CharacteristicProperties::NONE;
-
-            if js_sys::Reflect::get(&properties_obj, &"read".into())
-                .unwrap()
-                .as_bool()
-                .unwrap_or(false)
-            {
-                properties |= CharacteristicProperties::READ;
-            }
-            if js_sys::Reflect::get(&properties_obj, &"write".into())
-                .unwrap()
-                .as_bool()
-                .unwrap_or(false)
-            {
-                properties |= CharacteristicProperties::WRITE;
-            }
-            if js_sys::Reflect::get(&properties_obj, &"writeWithoutResponse".into())
-                .unwrap()
-                .as_bool()
-                .unwrap_or(false)
-            {
-                properties |= CharacteristicProperties::WRITE_WITHOUT_RESPONSE;
-            }
-            if js_sys::Reflect::get(&properties_obj, &"notify".into())
-                .unwrap()
-                .as_bool()
-                .unwrap_or(false)
-            {
-                properties |= CharacteristicProperties::NOTIFY;
-            }
-            if js_sys::Reflect::get(&properties_obj, &"indicate".into())
-                .unwrap()
-                .as_bool()
-                .unwrap_or(false)
-            {
-                properties |= CharacteristicProperties::INDICATE;
-            }
-
-            device_ref
-                .characteristics
-                .insert(characteristic_handle, characteristic);
-
-            let _ = self
-                .inner
-                .backend_bus
-                .send(BackendEvent::GattCharacteristic {
-                    peripheral_handle,
-                    service_handle,
-                    characteristic_handle,
-                    uuid,
-                    properties,
-                });
-        }
-
-        let _ = self
-            .inner
-            .backend_bus
-            .send(BackendEvent::GattCharacteristicsComplete {
+            self.send(BackendEvent::GattCharacteristic {
                 peripheral_handle,
                 service_handle,
-                error: None,
+                characteristic_handle,
+                uuid,
+                properties,
             });
-
+        }
+        self.send(BackendEvent::GattCharacteristicsComplete {
+            peripheral_handle,
+            service_handle,
+            error: None,
+        });
         Ok(())
     }
 
     async fn gatt_characteristic_read(
-        &self, peripheral_handle: PeripheralHandle, service_handle: ServiceHandle,
-        characteristic_handle: CharacteristicHandle, cache_mode: crate::CacheMode,
+        &self, peripheral_handle: PeripheralHandle, _service_handle: ServiceHandle,
+        characteristic_handle: CharacteristicHandle, _cache_mode: crate::CacheMode,
     ) -> Result<Vec<u8>> {
-        let device_ref = self
-            .inner
-            .devices
-            .get(&peripheral_handle)
-            .ok_or(Error::InvalidStateReference)?;
-
-        let characteristic = device_ref
-            .characteristics
-            .get(&characteristic_handle)
-            .ok_or(Error::InvalidStateReference)?;
-
-        let read_promise = characteristic.read_value();
-        let value_js = JsFuture::from(read_promise).await?;
-
-        Ok(read_bytes(value_js))
+        let device = self.device(peripheral_handle)?;
+        let characteristic = device.characteristic(characteristic_handle)?;
+        device
+            .gatt_operation(|| Ok(characteristic.read_value()))
+            .await?
+            .map(read_bytes)
+            .map_err(|err| map_gatt_error(err, GattError::ReadNotPermitted))
     }
 
     async fn gatt_characteristic_write(
-        &self, peripheral_handle: PeripheralHandle, service_handle: ServiceHandle,
+        &self, peripheral_handle: PeripheralHandle, _service_handle: ServiceHandle,
         characteristic_handle: CharacteristicHandle, write_type: WriteType, data: &[u8],
     ) -> Result<()> {
-        let device_ref = self
-            .inner
-            .devices
-            .get(&peripheral_handle)
-            .ok_or(Error::InvalidStateReference)?;
-
-        let characteristic = device_ref
-            .characteristics
-            .get(&characteristic_handle)
-            .ok_or(Error::InvalidStateReference)?;
-
-        let mut data_slice = data.to_vec();
-
-        let write_promise = match write_type {
-            WriteType::WithResponse => {
-                characteristic.write_value_with_response_with_u8_slice(&mut data_slice)
-            }
-            WriteType::WithoutResponse => {
-                characteristic.write_value_without_response_with_u8_slice(&mut data_slice)
-            }
-        };
-
-        JsFuture::from(write_promise?).await?;
-        Ok(())
+        let device = self.device(peripheral_handle)?;
+        let characteristic = device.characteristic(characteristic_handle)?;
+        let mut data = data.to_vec();
+        device
+            .gatt_operation(|| match write_type {
+                WriteType::WithResponse => {
+                    characteristic.write_value_with_response_with_u8_slice(&mut data)
+                }
+                WriteType::WithoutResponse => {
+                    characteristic.write_value_without_response_with_u8_slice(&mut data)
+                }
+            })
+            .await?
+            .map(drop)
+            .map_err(|err| map_gatt_error(err, GattError::WriteNotPermitted))
     }
 
     async fn gatt_characteristic_subscribe(
         &self, peripheral_handle: PeripheralHandle, service_handle: ServiceHandle,
         characteristic_handle: CharacteristicHandle,
     ) -> Result<()> {
-        let device_ref = self
-            .inner
-            .devices
-            .get(&peripheral_handle)
-            .ok_or(Error::InvalidStateReference)?;
+        let device = self.device(peripheral_handle)?;
+        let characteristic = device.characteristic(characteristic_handle)?;
 
-        let characteristic = device_ref
-            .characteristics
-            .get(&characteristic_handle)
-            .ok_or(Error::InvalidStateReference)?;
-
-        // Create event handler for characteristic value changes
-        let backend_bus = self.inner.backend_bus.clone();
-
-        // Capture the handles for the closure
-        let p_handle = peripheral_handle;
-        let s_handle = service_handle;
-        let c_handle = characteristic_handle;
-
-        let closure = Closure::wrap(Box::new(move |event: web_sys::Event| {
-            web_sys::console::log_1(&format!("Web backend: Event type: {}", event.type_()).into());
-
-            let target = event.target().unwrap();
-            let characteristic: BluetoothRemoteGattCharacteristic =
-                target.clone().dyn_into().unwrap();
-
-            // Try multiple approaches to get the notification data
-            web_sys::console::log_1(
-                &"Web backend: Trying different approaches to get notification data".into(),
-            );
-
-            // Log characteristic details
-            web_sys::console::log_1(
-                &format!(
-                    "Web backend: Characteristic UUID: {}",
-                    characteristic.uuid()
-                )
-                .into(),
-            );
-            let service = characteristic.service();
-            web_sys::console::log_1(
-                &format!("Web backend: Service UUID: {}", service.uuid()).into(),
-            );
-
-            // Check if the characteristic actually has a value
-            web_sys::console::log_1(
-                &format!(
-                    "Web backend: Characteristic has value: {}",
-                    characteristic.value().is_some()
-                )
-                .into(),
-            );
-
-            // Approach 1: Try to get the data from the event itself
-            // Some browsers might put the data in the event.detail or other properties
-            if let Ok(detail) = js_sys::Reflect::get(&event, &"detail".into()) {
-                if !detail.is_undefined() && !detail.is_null() {
-                    web_sys::console::log_1(
-                        &format!("Web backend: Event has detail property: {:?}", detail).into(),
-                    );
-                }
-            }
-
-            // Approach 2: Check if the event has a 'value' property directly
-            if let Ok(event_value) = js_sys::Reflect::get(&event, &"value".into()) {
-                if !event_value.is_undefined() && !event_value.is_null() {
-                    web_sys::console::log_1(
-                        &format!("Web backend: Event has value property: {:?}", event_value).into(),
-                    );
-                }
-            }
-
-            // Approach 3: Try casting the event to a more specific type
-            // Check if it's actually a BluetoothCharacteristicValueChangedEvent
-            if let Ok(specific_event) = event.dyn_into::<web_sys::Event>() {
-                web_sys::console::log_1(&"Web backend: Successfully cast to specific event".into());
-                // Log all enumerable properties of the event
-                let object: &js_sys::Object = specific_event.unchecked_ref();
-                let keys = js_sys::Object::keys(object);
-                web_sys::console::log_1(&format!("Web backend: Event keys: {:?}", keys).into());
-            }
-
-            // Approach 4: Get the value from the characteristic target directly
-            let value_from_target = characteristic.value();
-
-            if let Some(value) = value_from_target {
-                // The value is already a DataView
-                let data_view_length = value.byte_length() as usize;
-                web_sys::console::log_1(
-                    &format!("Web backend: DataView byte length: {}", data_view_length).into(),
-                );
-
-                // Try to get underlying ArrayBuffer and create Uint8Array
-                let array_buffer = value.buffer();
-                let uint8_array = js_sys::Uint8Array::new(&array_buffer);
-                let buffer_length = uint8_array.length() as usize;
-
-                web_sys::console::log_1(
-                    &format!(
-                        "Web backend: Got notification, Uint8Array buffer length: {}",
-                        buffer_length
-                    )
-                    .into(),
-                );
-                web_sys::console::log_1(
-                    &format!(
-                        "Web backend: ArrayBuffer byte length: {}",
-                        array_buffer.byte_length()
-                    )
-                    .into(),
-                );
-
-                if buffer_length > 0 || data_view_length > 0 {
-                    let actual_length = std::cmp::max(buffer_length, data_view_length);
-                    let mut buffer = vec![0u8; actual_length];
-
-                    if buffer_length > 0 {
-                        uint8_array.copy_to(&mut buffer);
-                        web_sys::console::log_1(
-                            &format!("Web backend: Data via Uint8Array: {:02x?}", buffer).into(),
-                        );
-                    } else if data_view_length > 0 {
-                        // Read byte by byte using DataView
-                        for i in 0..data_view_length {
-                            let byte = value.get_uint8(i);
-                            buffer[i] = byte;
+        // Listen before starting so that we don't miss any values. There can only be one
+        // listener, otherwise each value would be reported more than once.
+        let is_new = {
+            let mut connection = device.connection();
+            let is_new = !connection
+                .subscriptions
+                .contains_key(&characteristic_handle);
+            if is_new {
+                let backend_bus = self.inner.backend_bus.clone();
+                let source = characteristic.clone();
+                let listener = EventListener::new(
+                    &characteristic,
+                    "characteristicvaluechanged",
+                    move |_event| {
+                        if let Some(value) = source.value() {
+                            let _ = backend_bus.send(BackendEvent::GattCharacteristicNotify {
+                                peripheral_handle,
+                                service_handle,
+                                characteristic_handle,
+                                value: read_bytes(value),
+                            });
                         }
-                        web_sys::console::log_1(
-                            &format!("Web backend: Data via DataView: {:02x?}", buffer).into(),
-                        );
-                    }
-
-                    web_sys::console::log_1(
-                        &format!(
-                            "Web backend: About to send {} bytes to backend bus: {:02x?}",
-                            buffer.len(),
-                            buffer
-                        )
-                        .into(),
-                    );
-                    let _ = backend_bus.send(BackendEvent::GattCharacteristicNotify {
-                        peripheral_handle: p_handle,
-                        service_handle: s_handle,
-                        characteristic_handle: c_handle,
-                        value: buffer,
-                    });
-                    web_sys::console::log_1(
-                        &"Web backend: Notification sent to backend bus".into(),
-                    );
-                } else {
-                    web_sys::console::log_1(
-                        &"Web backend: Buffer length is 0 - trying alternative approaches".into(),
-                    );
-
-                    // Approach 5: Try to access the ArrayBuffer directly from the event
-                    let mut found_data = false;
-
-                    // Check if the event target has a different value property
-                    if let Ok(target_value) = js_sys::Reflect::get(&target, &"value".into()) {
-                        if target_value.is_instance_of::<js_sys::ArrayBuffer>() {
-                            web_sys::console::log_1(
-                                &"Web backend: Found ArrayBuffer in target.value".into(),
-                            );
-                            let array_buffer: js_sys::ArrayBuffer = target_value.into();
-                            let uint8_array = js_sys::Uint8Array::new(&array_buffer);
-                            let buffer_length = uint8_array.length() as usize;
-
-                            if buffer_length > 0 {
-                                let mut buffer = vec![0u8; buffer_length];
-                                uint8_array.copy_to(&mut buffer);
-
-                                web_sys::console::log_1(&format!("Web backend: Found data via target.value: {} bytes: {:02x?}", buffer.len(), buffer).into());
-
-                                let _ = backend_bus.send(BackendEvent::GattCharacteristicNotify {
-                                    peripheral_handle: p_handle,
-                                    service_handle: s_handle,
-                                    characteristic_handle: c_handle,
-                                    value: buffer,
-                                });
-                                found_data = true;
-                            }
-                        }
-                    }
-
-                    if !found_data {
-                        // Approach 6: Try manual read with a small delay
-                        let read_promise = characteristic.read_value();
-                        let backend_bus_clone = backend_bus.clone();
-                        wasm_bindgen_futures::spawn_local(async move {
-                            // Add a small delay before reading
-                            let delay_promise = js_sys::Promise::resolve(&JsValue::from(1));
-                            let _ = wasm_bindgen_futures::JsFuture::from(delay_promise).await;
-
-                            match wasm_bindgen_futures::JsFuture::from(read_promise).await {
-                                Ok(value_js) => {
-                                    let buffer = read_bytes(value_js);
-
-                                    web_sys::console::log_1(
-                                        &format!(
-                                            "Web backend: Manual read got {} bytes: {:02x?}",
-                                            buffer.len(),
-                                            buffer
-                                        )
-                                        .into(),
-                                    );
-
-                                    if !buffer.is_empty() {
-                                        let _ = backend_bus_clone.send(
-                                            BackendEvent::GattCharacteristicNotify {
-                                                peripheral_handle: p_handle,
-                                                service_handle: s_handle,
-                                                characteristic_handle: c_handle,
-                                                value: buffer,
-                                            },
-                                        );
-                                    }
-                                }
-                                Err(e) => {
-                                    web_sys::console::log_1(
-                                        &format!("Web backend: Manual read failed: {:?}", e).into(),
-                                    );
-                                }
-                            }
-                        });
-                    }
-                }
-            } else {
-                web_sys::console::log_1(
-                    &"Web backend: No value from characteristic.value()".into(),
-                );
+                    },
+                )?;
+                connection
+                    .subscriptions
+                    .insert(characteristic_handle, listener);
             }
-        }) as Box<dyn FnMut(_)>);
+            is_new
+        };
 
-        // Add debugging before event listener attachment
-        web_sys::console::log_1(&"Web backend: About to add event listener".into());
-
-        match characteristic.add_event_listener_with_callback(
-            "characteristicvaluechanged",
-            closure.as_ref().unchecked_ref(),
-        ) {
-            Ok(()) => {
-                web_sys::console::log_1(&"Web backend: Event listener added successfully".into())
-            }
-            Err(e) => web_sys::console::log_1(
-                &format!("Web backend: Failed to add event listener: {:?}", e).into(),
-            ),
+        let result = device
+            .gatt_operation(|| Ok(characteristic.start_notifications()))
+            .await
+            .and_then(|result| {
+                result
+                    .map(drop)
+                    .map_err(|err| map_gatt_error(err, GattError::Unsupported))
+            });
+        if result.is_err() && is_new {
+            device
+                .connection()
+                .subscriptions
+                .remove(&characteristic_handle);
         }
-
-        closure.forget(); // Keep the closure alive
-
-        web_sys::console::log_1(&"Web backend: About to start notifications".into());
-        let start_promise = characteristic.start_notifications();
-        match JsFuture::from(start_promise).await {
-            Ok(_) => {
-                web_sys::console::log_1(
-                    &"Web backend: start_notifications() completed successfully".into(),
-                );
-
-                // Verify that notifications are actually started
-                web_sys::console::log_1(
-                    &"Web backend: Checking if notifications are active...".into(),
-                );
-
-                // Let's also try to trigger a test read to see if the characteristic is working
-                web_sys::console::log_1(
-                    &"Web backend: Attempting test read of characteristic".into(),
-                );
-                let test_read_promise = characteristic.read_value();
-                match JsFuture::from(test_read_promise).await {
-                    Ok(value_js) => {
-                        let test_buffer = read_bytes(value_js);
-                        web_sys::console::log_1(
-                            &format!(
-                                "Web backend: Test read successful, {} bytes: {:02x?}",
-                                test_buffer.len(),
-                                test_buffer
-                            )
-                            .into(),
-                        );
-                    }
-                    Err(e) => {
-                        web_sys::console::log_1(
-                            &format!("Web backend: Test read failed: {:?}", e).into(),
-                        );
-                    }
-                }
-            }
-            Err(e) => {
-                web_sys::console::log_1(
-                    &format!("Web backend: start_notifications() failed: {:?}", e).into(),
-                );
-                return Err(e.into());
-            }
-        }
-
-        Ok(())
+        result
     }
 
     async fn gatt_characteristic_unsubscribe(
-        &self, peripheral_handle: PeripheralHandle, service_handle: ServiceHandle,
+        &self, peripheral_handle: PeripheralHandle, _service_handle: ServiceHandle,
         characteristic_handle: CharacteristicHandle,
     ) -> Result<()> {
-        let device_ref = self
-            .inner
-            .devices
-            .get(&peripheral_handle)
-            .ok_or(Error::InvalidStateReference)?;
-
-        let characteristic = device_ref
-            .characteristics
-            .get(&characteristic_handle)
-            .ok_or(Error::InvalidStateReference)?;
-
-        let stop_promise = characteristic.stop_notifications();
-        JsFuture::from(stop_promise).await?;
-
+        let device = self.device(peripheral_handle)?;
+        let characteristic = device.characteristic(characteristic_handle)?;
+        device
+            .gatt_operation(|| Ok(characteristic.stop_notifications()))
+            .await?
+            .map_err(|err| map_gatt_error(err, GattError::Unsupported))?;
+        device
+            .connection()
+            .subscriptions
+            .remove(&characteristic_handle);
         Ok(())
     }
 
@@ -822,31 +689,17 @@ impl BackendSession for WebSession {
         &self, peripheral_handle: PeripheralHandle, service_handle: ServiceHandle,
         characteristic_handle: CharacteristicHandle,
     ) -> Result<()> {
-        let mut device_ref = self
-            .inner
-            .devices
-            .get_mut(&peripheral_handle)
-            .ok_or(Error::InvalidStateReference)?;
-
-        let characteristic = device_ref
-            .characteristics
-            .get(&characteristic_handle)
-            .ok_or(Error::InvalidStateReference)?;
-
-        let descriptors_promise = characteristic.get_descriptors();
-        for descriptor in JsFuture::from(descriptors_promise).await?.iter() {
-            let descriptor_handle = DescriptorHandle(
-                self.inner
-                    .next_descriptor_handle
-                    .fetch_add(1, Ordering::SeqCst),
-            );
-
-            let uuid_str = descriptor.uuid();
-            let uuid = Uuid::parse_str(&uuid_str).unwrap_or_default();
-
-            device_ref.descriptors.insert(descriptor_handle, descriptor);
-
-            let _ = self.inner.backend_bus.send(BackendEvent::GattDescriptor {
+        let device = self.device(peripheral_handle)?;
+        let characteristic = device.characteristic(characteristic_handle)?;
+        let descriptors = device
+            .gatt_operation(|| Ok(characteristic.get_descriptors()))
+            .await?;
+        for descriptor in empty_if_not_found(descriptors.map(|d| d.iter().collect()))? {
+            let uuid = parse_uuid(&descriptor.uuid());
+            let descriptor_handle = index(&mut device.connection().descriptors, descriptor, || {
+                DescriptorHandle(self.new_attribute_handle())
+            });
+            self.send(BackendEvent::GattDescriptor {
                 peripheral_handle,
                 service_handle,
                 characteristic_handle,
@@ -854,79 +707,46 @@ impl BackendSession for WebSession {
                 uuid,
             });
         }
-
-        let _ = self
-            .inner
-            .backend_bus
-            .send(BackendEvent::GattDescriptorsComplete {
-                peripheral_handle,
-                service_handle,
-                characteristic_handle,
-                error: None,
-            });
-
+        self.send(BackendEvent::GattDescriptorsComplete {
+            peripheral_handle,
+            service_handle,
+            characteristic_handle,
+            error: None,
+        });
         Ok(())
     }
 
     async fn gatt_descriptor_read(
-        &self, peripheral_handle: PeripheralHandle, service_handle: ServiceHandle,
-        characteristic_handle: CharacteristicHandle, descriptor_handle: DescriptorHandle,
-        cache_mode: crate::CacheMode,
+        &self, peripheral_handle: PeripheralHandle, _service_handle: ServiceHandle,
+        _characteristic_handle: CharacteristicHandle, descriptor_handle: DescriptorHandle,
+        _cache_mode: crate::CacheMode,
     ) -> Result<Vec<u8>> {
-        let device_ref = self
-            .inner
-            .devices
-            .get(&peripheral_handle)
-            .ok_or(Error::InvalidStateReference)?;
-
-        let descriptor = device_ref
-            .descriptors
-            .get(&descriptor_handle)
-            .ok_or(Error::InvalidStateReference)?;
-
-        let read_promise = descriptor.read_value();
-        let value_js = JsFuture::from(read_promise).await?;
-
-        Ok(read_bytes(value_js))
+        let device = self.device(peripheral_handle)?;
+        let descriptor = device.descriptor(descriptor_handle)?;
+        device
+            .gatt_operation(|| Ok(descriptor.read_value()))
+            .await?
+            .map(read_bytes)
+            .map_err(|err| map_gatt_error(err, GattError::ReadNotPermitted))
     }
 
     async fn gatt_descriptor_write(
-        &self, peripheral_handle: PeripheralHandle, service_handle: ServiceHandle,
-        characteristic_handle: CharacteristicHandle, descriptor_handle: DescriptorHandle,
+        &self, peripheral_handle: PeripheralHandle, _service_handle: ServiceHandle,
+        _characteristic_handle: CharacteristicHandle, descriptor_handle: DescriptorHandle,
         data: &[u8],
     ) -> Result<()> {
-        let device_ref = self
-            .inner
-            .devices
-            .get(&peripheral_handle)
-            .ok_or(Error::InvalidStateReference)?;
-
-        let descriptor = device_ref
-            .descriptors
-            .get(&descriptor_handle)
-            .ok_or(Error::InvalidStateReference)?;
-
-        let mut data_slice = data.to_vec();
-
-        let write_promise = descriptor.write_value_with_u8_slice(&mut data_slice);
-        JsFuture::from(write_promise?).await?;
-
-        Ok(())
+        let device = self.device(peripheral_handle)?;
+        let descriptor = device.descriptor(descriptor_handle)?;
+        let mut data = data.to_vec();
+        device
+            .gatt_operation(|| descriptor.write_value_with_u8_slice(&mut data))
+            .await?
+            .map(drop)
+            .map_err(|err| map_gatt_error(err, GattError::WriteNotPermitted))
     }
-    //fn gatt_service_uuid(&self, peripheral_handle: PeripheralHandle,
-    //                     service_handle: ServiceHandle)
-    //                     -> Result<uuid::Uuid> {
-    //    todo!()
-    //}
-
-    //fn gatt_characteristic_uuid(&self, peripheral_handle: PeripheralHandle,
-    //                            characteristic_handle: CharacteristicHandle)
-    //                            -> Result<uuid::Uuid> {
-    //    todo!()
-    //}
 
     fn flush(&self, id: u32) -> Result<()> {
-        let _ = self.inner.backend_bus.send(BackendEvent::Flush(id));
+        self.send(BackendEvent::Flush(id));
         Ok(())
     }
 }

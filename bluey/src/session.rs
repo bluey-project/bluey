@@ -445,11 +445,13 @@ pub(crate) struct DescriptorStateInner {
 #[derive(Clone, Debug)]
 pub struct Filter {
     pub(crate) service_uuids: HashSet<Uuid>,
+    pub(crate) optional_service_uuids: HashSet<Uuid>,
 }
 impl Filter {
     pub fn new() -> Self {
         Self {
             service_uuids: HashSet::new(),
+            optional_service_uuids: HashSet::new(),
         }
     }
     /*
@@ -460,6 +462,17 @@ impl Filter {
     */
     pub fn add_service(&mut self, uuid: Uuid) -> &mut Self {
         self.service_uuids.insert(uuid);
+
+        self
+    }
+
+    /// Request access to a service without requiring peripherals to advertise it.
+    ///
+    /// Web browsers only give access to services that were requested when
+    /// selecting a peripheral, either with this or [`Self::add_service`]. This
+    /// has no effect on other platforms.
+    pub fn add_optional_service(&mut self, uuid: Uuid) -> &mut Self {
+        self.optional_service_uuids.insert(uuid);
 
         self
     }
