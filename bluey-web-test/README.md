@@ -32,6 +32,31 @@ This crate provides a web-based test application for the Bluey library's Web Blu
    - Select your heart rate monitor from the list
    - Watch the log for real-time heart rate data!
 
+## Running the GATT checks
+
+`run-gatt-test.mjs` runs the checks from Bluey's `gatt-test` example in Chrome.
+It needs Node.js 22 or later and the `wasm-bindgen` command, in the same version
+as the `wasm-bindgen` crate in `Cargo.lock`:
+
+```bash
+cargo install wasm-bindgen-cli --version <version>
+node run-gatt-test.mjs
+```
+
+This uses a simulated peripheral, from `fake-bluetooth.js`. To use a real one, run
+the [iOS test peripheral](../ios-test-peripheral/README.md) on a nearby device:
+
+```bash
+node run-gatt-test.mjs --device "My iPad"
+```
+
+The name is optional, but Chrome may list the device by its own name instead of
+`BlueyTest`. Leave the browser window alone while the device picker is open, since
+clicking elsewhere closes it. Set `VERBOSE=1` to see all logging, or `CHROME` to use
+another Chromium-based browser.
+
+The checks skip RSSI and included services, which browsers don't support.
+
 ## Features Tested
 
 - **Device Selection**: Uses Web Bluetooth's `requestDevice()` API
@@ -59,7 +84,9 @@ This test should work with any Bluetooth LE device that implements the standard 
 ## Web Bluetooth Limitations
 
 - **No scanning**: Web Bluetooth doesn't support traditional scanning. Instead, users select devices from a browser dialog.
-- **HTTPS required**: Web Bluetooth only works over HTTPS connections.
+- **Services must be requested**: Pages can only use the services they asked for when selecting a device. Use `Filter::add_optional_service` for those that the device doesn't advertise.
+- **Reconnecting**: On macOS, Chrome drops a connection that's made right after disconnecting. Wait for about a second first.
+- **HTTPS required**: Web Bluetooth only works over HTTPS connections, or on `localhost`.
 - **User gesture required**: Bluetooth access must be initiated by user interaction (button click).
 - **Limited device access**: Only devices matching the service filter are shown in the selection dialog.
 

@@ -1,3 +1,8 @@
+#[path = "../../bluey/examples/gatt-test/checks.rs"]
+mod gatt_checks;
+mod gatt_test;
+mod time;
+
 use bluey::session::{Filter, SessionConfig};
 use bluey::uuid::uuid_from_u16;
 use bluey::{characteristic::Characteristic, peripheral::Peripheral, service::Service};

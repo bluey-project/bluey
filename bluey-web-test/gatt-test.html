@@ -1,0 +1,18 @@
+<!DOCTYPE html>
+<meta charset="utf-8">
+<title>Bluey GATT test</title>
+<p>This page is driven by run-gatt-test.mjs, which reports the results.</p>
+<script type="module">
+  if (new URLSearchParams(location.search).has("fake")) {
+    await new Promise((resolve, reject) => {
+      const script = document.createElement("script");
+      script.src = "/fake-bluetooth.js";
+      script.onload = resolve;
+      script.onerror = reject;
+      document.head.append(script);
+    });
+  }
+  const bluey = await import("/pkg/bluey_web_test.js");
+  await bluey.default();
+  window.bluey = bluey;
+</script>

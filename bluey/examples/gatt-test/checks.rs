@@ -1,6 +1,7 @@
 //! GATT checks against a peripheral with known services
 //!
-//! These are shared with Bluey-UI's `android-test` feature, to run them on Android.
+//! These are shared with Bluey-UI's `android-test` feature, to run them on Android,
+//! and with `bluey-web-test`, which provides a `time` module for browsers.
 
 use bluey::{
     characteristic::{Characteristic, WriteType},
@@ -13,9 +14,13 @@ use bluey::{
 use futures::{Stream, StreamExt};
 use std::fmt::Debug;
 use std::future::Future;
-use std::time::{Duration, Instant};
-use tokio::time::{sleep, timeout};
+use std::time::Duration;
+#[cfg(not(target_arch = "wasm32"))]
+use tokio::time::{sleep, timeout, Instant};
 use uuid::Uuid;
+
+#[cfg(target_arch = "wasm32")]
+use super::time::{sleep, timeout, Instant};
 
 const HEART_RATE_SERVICE: Uuid = uuid_from_u16(0x180D);
 const EXTENDED_PROPERTIES: Uuid = uuid_from_u16(0x2900);
@@ -78,6 +83,13 @@ async fn limit<T>(request: impl Future<Output = bluey::Result<T>>) -> Result<T, 
     }
 }
 
+/// Browsers might not say why an operation failed
+fn is_refused<T>(result: &Result<T, String>, reason: &str) -> bool {
+    let is_web = cfg!(target_arch = "wasm32");
+    matches!(result, Err(err) if err.contains(reason)
+        || is_web && err.contains("PeripheralGattProtocolError"))
+}
+
 async fn wait_for(
     events: &mut (impl Stream<Item = Event> + Unpin), matches: impl Fn(&Event) -> bool,
 ) -> bool {
@@ -121,6 +133,20 @@ async fn find_peripherals(session: &Session, count: usize) -> bluey::Result<Vec<
     let mut events = Box::pin(session.events()?);
     let mut filter = Filter::new();
     filter.add_service(HEART_RATE_SERVICE);
+    if !session.supports_scanning() {
+        filter.add_optional_service(TEST_SERVICE);
+        session.select_peripheral(filter).await?;
+        while let Some(event) = events.next().await {
+            match event {
+                Event::PeripheralSelected { peripheral, .. } => return Ok(vec![peripheral]),
+                Event::PeripheralSelectionCancelled | Event::PeripheralSelectionFailed { .. } => {
+                    break
+                }
+                _ => {}
+            }
+        }
+        return Ok(vec![]);
+    }
     session.start_scanning(filter).await?;
 
     let mut found = vec![];
@@ -174,11 +200,7 @@ async fn test_values(
 
     drain(events).await;
     let r = limit(refused.read_value(CacheMode::Uncached)).await;
-    report.check(
-        "refused read",
-        matches!(&r, Err(err) if err.contains("ReadNotPermitted")),
-        r,
-    );
+    report.check("refused read", is_refused(&r, "ReadNotPermitted"), r);
     let notified = timeout(Duration::from_millis(500), async {
         while let Some(event) = events.next().await {
             if matches!(event, Event::ServiceGattCharacteristicValueNotify { .. }) {
@@ -190,11 +212,7 @@ async fn test_values(
     .is_ok();
     report.check("refused read doesn't report a value", !notified, ());
     let r = limit(refused.write_value(WriteType::WithResponse, b"x")).await;
-    report.check(
-        "refused write",
-        matches!(&r, Err(err) if err.contains("WriteNotPermitted")),
-        r,
-    );
+    report.check("refused write", is_refused(&r, "WriteNotPermitted"), r);
 }
 
 async fn test_notifications(
@@ -202,7 +220,11 @@ async fn test_notifications(
     characteristics: &[Characteristic],
 ) {
     let read = find(characteristics, READ);
-    for (name, uuid, min_values) in [("notify", NOTIFY, 20), ("indicate", INDICATE, 4)] {
+    for (name, uuid, min_values) in [
+        ("notify", NOTIFY, 20),
+        ("indicate", INDICATE, 4),
+        ("notify again", NOTIFY, 20),
+    ] {
         let characteristic = find(characteristics, uuid);
         report.check_ok(
             &format!("{name}: subscribe"),
@@ -336,22 +358,34 @@ async fn test_overlapping_requests(
         echo.write_value(WriteType::WithResponse, b"one"),
         echo.write_value(WriteType::WithResponse, b"two")
     );
-    check_overlapping!("RSSI reads", peripheral.read_rssi(), peripheral.read_rssi());
+    let is_web = cfg!(target_arch = "wasm32");
+    if !is_web {
+        check_overlapping!("RSSI reads", peripheral.read_rssi(), peripheral.read_rssi());
+        check_overlapping!(
+            "included service discovery",
+            service.discover_included_services(),
+            service.discover_included_services()
+        );
+    }
     check_overlapping!(
         "service discovery",
         peripheral.discover_services(None),
         peripheral.discover_services(None)
     );
     check_overlapping!(
-        "included service discovery",
-        service.discover_included_services(),
-        service.discover_included_services()
-    );
-    check_overlapping!(
         "characteristic discovery",
         service.discover_characteristics(),
         service.discover_characteristics()
     );
+    sleep(Duration::from_millis(300)).await;
+    let services = peripheral.primary_services();
+    let count = services
+        .iter()
+        .filter(|s| s.uuid().ok() == Some(TEST_SERVICE))
+        .count();
+    report.check("services aren't duplicated", count == 1, count);
+    let count = service.characteristics().map(|c| c.len()).unwrap_or(0);
+    report.check("characteristics aren't duplicated", count == 6, count);
     check_overlapping!(
         "descriptor discovery",
         echo.discover_descriptors(),
@@ -373,6 +407,32 @@ async fn test_overlapping_requests(
         a.is_err() && b.is_ok(),
         (a, b),
     );
+}
+
+async fn test_included_services(
+    report: &mut Report, events: &mut (impl Stream<Item = Event> + Unpin), service: &Service,
+) {
+    report.check_ok(
+        "discover included services",
+        limit(service.discover_included_services()).await,
+    );
+    wait_for(events, |e| {
+        matches!(e, Event::ServiceIncludedGattServicesComplete { .. })
+    })
+    .await;
+    let included_services = service.included_services().unwrap_or_default();
+    let included: Vec<_> = included_services
+        .iter()
+        .filter_map(|s| s.uuid().ok())
+        .collect();
+    report.check(
+        "included service",
+        included == [INCLUDED_SERVICE] || included == [BUMBLE_INCLUDED_SERVICE],
+        &included,
+    );
+    if let Some(included_service) = included_services.first() {
+        test_included_service(report, events, included_service).await;
+    }
 }
 
 async fn test_included_service(
@@ -422,8 +482,12 @@ async fn test_connection(report: &mut Report, session: &Session, peripheral: &Pe
     })
     .await;
     report.check("connected event", ok, ());
-    let r = limit(peripheral.read_rssi()).await;
-    report.check("read RSSI", matches!(r, Ok(-127..=20)), r);
+    // Browsers don't support these
+    let is_web = cfg!(target_arch = "wasm32");
+    if !is_web {
+        let r = limit(peripheral.read_rssi()).await;
+        report.check("read RSSI", matches!(r, Ok(-127..=20)), r);
+    }
 
     report.check_ok(
         "discover services",
@@ -441,26 +505,8 @@ async fn test_connection(report: &mut Report, session: &Session, peripheral: &Pe
         return;
     };
 
-    report.check_ok(
-        "discover included services",
-        limit(service.discover_included_services()).await,
-    );
-    wait_for(&mut events, |e| {
-        matches!(e, Event::ServiceIncludedGattServicesComplete { .. })
-    })
-    .await;
-    let included_services = service.included_services().unwrap_or_default();
-    let included: Vec<_> = included_services
-        .iter()
-        .filter_map(|s| s.uuid().ok())
-        .collect();
-    report.check(
-        "included service",
-        included == [INCLUDED_SERVICE] || included == [BUMBLE_INCLUDED_SERVICE],
-        &included,
-    );
-    if let Some(included_service) = included_services.first() {
-        test_included_service(report, &mut events, included_service).await;
+    if !is_web {
+        test_included_services(report, &mut events, &service).await;
     }
 
     report.check_ok(
@@ -496,7 +542,13 @@ async fn test_connection(report: &mut Report, session: &Session, peripheral: &Pe
         limit(echo.write_value(WriteType::WithResponse, b"z")),
         limit(indicate.subscribe()),
         limit(peripheral.discover_services(None)),
-        limit(peripheral.read_rssi()),
+        limit(async {
+            if is_web {
+                Ok(0)
+            } else {
+                peripheral.read_rssi().await
+            }
+        }),
         limit(peripheral.disconnect())
     );
     report.check_ok("disconnect", disconnected);
@@ -516,11 +568,20 @@ async fn test_connection(report: &mut Report, session: &Session, peripheral: &Pe
     );
 }
 
+/// Chrome reports a disconnect before the system has finished disconnecting. On macOS
+/// that then ends a new connection, if there's already one.
+async fn before_reconnecting() {
+    if cfg!(target_arch = "wasm32") {
+        sleep(Duration::from_secs(1)).await;
+    }
+}
+
 async fn test_one(report: &mut Report, session: &Session, peripheral: &Peripheral) {
     // The second time checks that reconnecting works
     for round in 1..=2 {
         (report.log)(&format!("Connection {round}:"));
         test_connection(report, session, peripheral).await;
+        before_reconnecting().await;
     }
 
     (report.log)("Connection attempts:");
@@ -534,6 +595,7 @@ async fn test_one(report: &mut Report, session: &Session, peripheral: &Periphera
         results.0 != Err(TIMED_OUT.to_string()) && results.1.is_ok(),
         results,
     );
+    before_reconnecting().await;
     report.check_both(
         "overlapping connects",
         tokio::join!(limit(peripheral.connect()), limit(peripheral.connect())),
