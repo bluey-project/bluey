@@ -39,12 +39,45 @@ impl From<bluer::Error> for Error {
             bluer::ErrorKind::AlreadyConnected => Error::InvalidStateReference,
             bluer::ErrorKind::NotReady => Error::PeripheralUnreachable,
             bluer::ErrorKind::NotAuthorized => Error::PeripheralAccessDenied,
-            bluer::ErrorKind::NotPermitted => {
-                Error::PeripheralGattProtocolError(GattError::WriteNotPermitted)
-            }
+            bluer::ErrorKind::NotPermitted => Error::PeripheralAccessDenied,
             bluer::ErrorKind::NotSupported => Error::Unsupported,
             _ => Error::Other(anyhow::anyhow!(value)),
         }
+    }
+}
+
+/// Maps an error from a GATT operation.
+///
+/// BlueZ uses the same error for anything that isn't permitted. `refused` is what to
+/// report if the message doesn't have a more specific reason.
+fn map_gatt_error(err: bluer::Error, refused: GattError) -> Error {
+    let message = err.message.to_lowercase();
+    match err.kind {
+        bluer::ErrorKind::NotPermitted if message.contains("paired") => {
+            GattError::InsufficientAuthentication.into()
+        }
+        bluer::ErrorKind::NotPermitted => refused.into(),
+        bluer::ErrorKind::NotAuthorized => GattError::InsufficientAuthorization.into(),
+        bluer::ErrorKind::NotSupported => GattError::Unsupported.into(),
+        _ if message.contains("not connected") => Error::PeripheralUnreachable,
+        _ => err.into(),
+    }
+}
+
+/// A task that's stopped when dropped
+#[derive(Debug)]
+struct Task(JoinHandle<()>);
+
+impl Task {
+    async fn stop(mut self) {
+        self.0.abort();
+        let _ = (&mut self.0).await;
+    }
+}
+
+impl Drop for Task {
+    fn drop(&mut self) {
+        self.0.abort();
     }
 }
 
@@ -70,6 +103,119 @@ struct LinuxPeripheral {
     peripheral_handle: PeripheralHandle,
     device: Device,
     inner: Arc<StdRwLock<LinuxPeripheralInner>>,
+    link: Arc<LinuxLink>,
+}
+
+/// Tracks the connection to a peripheral. None of the `StdMutex`es are held across an await.
+#[derive(Debug)]
+struct LinuxLink {
+    // Serializes connection attempts, since BlueZ fails overlapping ones
+    connecting: Mutex<()>,
+
+    // Serializes GATT operations, since BlueZ fails overlapping writes
+    operation: Mutex<()>,
+
+    // Changes for each disconnect, including when a connection attempt is cancelled
+    disconnects: watch::Sender<u32>,
+
+    // Waits for the peripheral to disconnect. This is only set while connected.
+    monitor: StdMutex<Option<Task>>,
+
+    // Dropping one of these stops notifications
+    subscriptions: StdMutex<HashMap<CharacteristicHandle, Task>>,
+}
+
+impl LinuxLink {
+    fn new() -> Self {
+        Self {
+            connecting: Mutex::new(()),
+            operation: Mutex::new(()),
+            disconnects: watch::channel(0).0,
+            monitor: StdMutex::new(None),
+            subscriptions: StdMutex::new(HashMap::new()),
+        }
+    }
+
+    fn is_connected(&self) -> bool {
+        self.monitor.lock().unwrap().is_some()
+    }
+
+    /// Runs a future, giving up if the peripheral disconnects
+    async fn until_disconnected<T>(&self, future: impl Future<Output = T>) -> Option<T> {
+        let mut disconnects = self.disconnects.subscribe();
+        tokio::select! {
+            result = future => Some(result),
+            _ = disconnects.changed() => None,
+        }
+    }
+}
+
+impl LinuxPeripheral {
+    /// Performs a GATT operation once any others have finished
+    async fn gatt_operation<T>(
+        &self, refused: GattError, operation: impl Future<Output = bluer::Result<T>>,
+    ) -> Result<T> {
+        if !self.link.is_connected() {
+            return Err(Error::PeripheralUnreachable);
+        }
+        self.link
+            .until_disconnected(async {
+                let _guard = self.link.operation.lock().await;
+                operation.await
+            })
+            .await
+            .ok_or(Error::PeripheralUnreachable)?
+            .map_err(|err| map_gatt_error(err, refused))
+    }
+
+    fn characteristic(
+        &self, handle: CharacteristicHandle,
+    ) -> Result<bluer::gatt::remote::Characteristic> {
+        let inner = self.inner.read().unwrap();
+        let characteristic = inner.gatt_characteristics.get(&handle);
+        characteristic
+            .map(|characteristic| characteristic.clone())
+            .ok_or(Error::InvalidStateReference)
+    }
+
+    fn descriptor(&self, handle: DescriptorHandle) -> Result<bluer::gatt::remote::Descriptor> {
+        let inner = self.inner.read().unwrap();
+        let descriptor = inner.gatt_descriptors.get(&handle);
+        descriptor
+            .map(|descriptor| descriptor.clone())
+            .ok_or(Error::InvalidStateReference)
+    }
+
+    fn service(&self, handle: ServiceHandle) -> Result<bluer::gatt::remote::Service> {
+        let inner = self.inner.read().unwrap();
+        let service = inner.gatt_services.get(&handle);
+        service
+            .map(|service| service.clone())
+            .ok_or(Error::InvalidStateReference)
+    }
+}
+
+/// Updates our state after a disconnect, and cancels anything that was in progress.
+fn on_disconnected(
+    peripheral_handle: PeripheralHandle, link: &LinuxLink, inner: &StdRwLock<LinuxPeripheralInner>,
+    backend_bus: &mpsc::UnboundedSender<BackendEvent>,
+) {
+    let monitor = link.monitor.lock().unwrap().take();
+    let subscriptions = std::mem::take(&mut *link.subscriptions.lock().unwrap());
+    {
+        let inner = inner.read().unwrap();
+        inner.gatt_services.clear();
+        inner.gatt_characteristics.clear();
+        inner.gatt_descriptors.clear();
+    }
+    link.disconnects.send_modify(|count| *count += 1);
+    drop(subscriptions);
+    if monitor.is_some() {
+        let _ = backend_bus.send(BackendEvent::PeripheralDisconnected {
+            peripheral_handle,
+            error: None,
+        });
+    }
 }
 
 #[derive(Debug)]
@@ -145,6 +291,7 @@ impl LinuxSession {
                         gatt_characteristics: DashMap::new(),
                         gatt_descriptors: DashMap::new(),
                     })),
+                    link: Arc::new(LinuxLink::new()),
                 };
                 self.inner
                     .peripherals_by_mac
@@ -380,37 +527,114 @@ impl BackendSession for LinuxSession {
 
     async fn peripheral_connect(&self, peripheral_handle: PeripheralHandle) -> Result<()> {
         let peripheral = self.linux_peripheral_from_handle(peripheral_handle)?;
-        peripheral.device.connect().await?;
-        let _ = self
-            .backend_bus
-            .send(BackendEvent::PeripheralConnected { peripheral_handle });
-        Ok(())
+        let link = &peripheral.link;
+        let connect = async {
+            let _guard = link.connecting.lock().await;
+            if link.is_connected() {
+                return Ok(());
+            }
+
+            // Start listening first so that we can't miss a disconnect
+            let events = peripheral.device.events().await?;
+            match peripheral.device.connect().await {
+                Err(err) if err.kind != bluer::ErrorKind::AlreadyConnected => {
+                    return Err(err.into());
+                }
+                _ => {}
+            }
+
+            // This doesn't keep the peripheral alive, since that's what owns the task
+            let weak_link = Arc::downgrade(&peripheral.link);
+            let weak_inner = Arc::downgrade(&peripheral.inner);
+            let backend_bus = self.backend_bus.clone();
+            let mut monitor = link.monitor.lock().unwrap();
+            *monitor = Some(Task(tokio::spawn(async move {
+                pin_mut!(events);
+                while let Some(event) = events.next().await {
+                    let DeviceEvent::PropertyChanged(property) = event;
+                    if matches!(property, bluer::DeviceProperty::Connected(false)) {
+                        break;
+                    }
+                }
+                if let (Some(link), Some(inner)) = (weak_link.upgrade(), weak_inner.upgrade()) {
+                    on_disconnected(peripheral_handle, &link, &inner, &backend_bus);
+                }
+            })));
+            let _ = self
+                .backend_bus
+                .send(BackendEvent::PeripheralConnected { peripheral_handle });
+            Ok(())
+        };
+        link.until_disconnected(connect)
+            .await
+            .unwrap_or_else(|| Err(Error::Other(anyhow!("Connection request was cancelled"))))
     }
     async fn peripheral_disconnect(&self, peripheral_handle: PeripheralHandle) -> Result<()> {
         let peripheral = self.linux_peripheral_from_handle(peripheral_handle)?;
-        peripheral.device.disconnect().await?;
-        let _ = self.backend_bus.send(BackendEvent::PeripheralDisconnected {
+        // This also cancels a pending connection attempt
+        let result = peripheral.device.disconnect().await;
+        if let Err(err) = result {
+            // BlueZ returns an error if there wasn't a connection
+            if peripheral.device.is_connected().await.unwrap_or(false) {
+                return Err(err.into());
+            }
+            debug!("Ignoring error while disconnecting: {err}");
+        }
+        on_disconnected(
             peripheral_handle,
-            error: None,
-        });
+            &peripheral.link,
+            &peripheral.inner,
+            &self.backend_bus,
+        );
         Ok(())
     }
     fn peripheral_drop_gatt_state(&self, peripheral_handle: PeripheralHandle) {
-        // TODO
+        let Ok(peripheral) = self.linux_peripheral_from_handle(peripheral_handle) else {
+            return;
+        };
+        if !peripheral.link.is_connected() {
+            return;
+        }
+        on_disconnected(
+            peripheral_handle,
+            &peripheral.link,
+            &peripheral.inner,
+            &self.backend_bus,
+        );
+        // This can be called while dropping a peripheral, which might not be from async code
+        match tokio::runtime::Handle::try_current() {
+            Ok(runtime) => {
+                runtime.spawn(async move {
+                    if let Err(err) = peripheral.device.disconnect().await {
+                        warn!("Failed to disconnect from dropped peripheral: {err}");
+                    }
+                });
+            }
+            Err(_) => warn!("Can't disconnect from peripheral dropped outside of a Tokio runtime"),
+        }
     }
 
     async fn peripheral_read_rssi(&self, peripheral_handle: PeripheralHandle) -> Result<i16> {
         let peripheral = self.linux_peripheral_from_handle(peripheral_handle)?;
-        Ok(peripheral.device.rssi().await?.unwrap_or(0))
+        // BlueZ only knows the RSSI of devices that it has recently seen advertising, which
+        // usually excludes connected devices.
+        peripheral.device.rssi().await?.ok_or(Error::Unsupported)
     }
 
     async fn peripheral_discover_gatt_services(
         &self, peripheral_handle: PeripheralHandle, of_interest_hint: Option<Vec<Uuid>>,
     ) -> Result<()> {
         let peripheral = self.linux_peripheral_from_handle(peripheral_handle)?;
-        let services = peripheral.device.services().await?;
-        for service in services {
-            let uuid = service.uuid().await?;
+        let services = peripheral
+            .gatt_operation(GattError::Unsupported, async {
+                let mut services = vec![];
+                for service in peripheral.device.services().await? {
+                    services.push((service.uuid().await?, service.primary().await?, service));
+                }
+                Ok(services)
+            })
+            .await?;
+        for (uuid, is_primary, service) in services {
             let service_handle = ServiceHandle(service.id() as u32);
             peripheral
                 .inner
@@ -418,6 +642,9 @@ impl BackendSession for LinuxSession {
                 .unwrap()
                 .gatt_services
                 .insert(service_handle, service);
+            if !is_primary {
+                continue;
+            }
             let _ = self.backend_bus.send(BackendEvent::GattService {
                 peripheral_handle,
                 service_handle,
@@ -433,8 +660,38 @@ impl BackendSession for LinuxSession {
     async fn gatt_service_discover_includes(
         &self, peripheral_handle: PeripheralHandle, service_handle: ServiceHandle,
     ) -> Result<()> {
-        // bluer discovers included services along with primary services.
-        // This is a no-op.
+        let peripheral = self.linux_peripheral_from_handle(peripheral_handle)?;
+        let service = peripheral.service(service_handle)?;
+        let included = peripheral
+            .gatt_operation(GattError::Unsupported, async {
+                // BlueZ leaves this property out if there aren't any
+                let ids = service.includes().await.unwrap_or_else(|err| {
+                    debug!("No included services: {err}");
+                    vec![]
+                });
+                let mut included = vec![];
+                for id in ids {
+                    let service = peripheral.device.service(id).await?;
+                    included.push((service.uuid().await?, service));
+                }
+                Ok(included)
+            })
+            .await?;
+        for (uuid, service) in included {
+            let included_service_handle = ServiceHandle(service.id() as u32);
+            peripheral
+                .inner
+                .read()
+                .unwrap()
+                .gatt_services
+                .insert(included_service_handle, service);
+            let _ = self.backend_bus.send(BackendEvent::GattIncludedService {
+                peripheral_handle,
+                parent_service_handle: service_handle,
+                included_service_handle,
+                uuid,
+            });
+        }
         let _ = self
             .backend_bus
             .send(BackendEvent::GattIncludedServicesComplete {
@@ -453,20 +710,20 @@ impl BackendSession for LinuxSession {
             service_handle,
             peripheral_handle
         );
-        let service = peripheral
-            .inner
-            .read()
-            .unwrap()
-            .gatt_services
-            .get(&service_handle)
-            .ok_or(Error::InvalidStateReference)?
-            .clone();
+        let service = peripheral.service(service_handle)?;
         log::debug!("Service: {:?}", service);
 
-        let characteristics = service.characteristics().await?;
-        for char in characteristics {
-            let uuid = char.uuid().await?;
-            let properties = char.flags().await?.into();
+        let characteristics = peripheral
+            .gatt_operation(GattError::Unsupported, async {
+                let mut characteristics = vec![];
+                for char in service.characteristics().await? {
+                    characteristics.push((char.uuid().await?, char.flags().await?, char));
+                }
+                Ok(characteristics)
+            })
+            .await?;
+        for (uuid, flags, char) in characteristics {
+            let properties = flags.into();
             let characteristic_handle = CharacteristicHandle(char.id() as u32);
             peripheral
                 .inner
@@ -497,15 +754,10 @@ impl BackendSession for LinuxSession {
         characteristic_handle: CharacteristicHandle, cache_mode: crate::CacheMode,
     ) -> Result<Vec<u8>> {
         let peripheral = self.linux_peripheral_from_handle(peripheral_handle)?;
-        let characteristic = peripheral
-            .inner
-            .read()
-            .unwrap()
-            .gatt_characteristics
-            .get(&characteristic_handle)
-            .ok_or(Error::InvalidStateReference)?
-            .clone();
-        Ok(characteristic.read().await?)
+        let characteristic = peripheral.characteristic(characteristic_handle)?;
+        peripheral
+            .gatt_operation(GattError::ReadNotPermitted, characteristic.read())
+            .await
     }
 
     async fn gatt_characteristic_write(
@@ -514,14 +766,7 @@ impl BackendSession for LinuxSession {
         data: &[u8],
     ) -> Result<()> {
         let peripheral = self.linux_peripheral_from_handle(peripheral_handle)?;
-        let characteristic = peripheral
-            .inner
-            .read()
-            .unwrap()
-            .gatt_characteristics
-            .get(&characteristic_handle)
-            .ok_or(Error::InvalidStateReference)?
-            .clone();
+        let characteristic = peripheral.characteristic(characteristic_handle)?;
         let write_req = bluer::gatt::remote::CharacteristicWriteRequest {
             op_type: match write_type {
                 WriteType::WithResponse => bluer::gatt::WriteOp::Request,
@@ -529,8 +774,12 @@ impl BackendSession for LinuxSession {
             },
             ..Default::default()
         };
-        characteristic.write_ext(data, &write_req).await?;
-        Ok(())
+        peripheral
+            .gatt_operation(
+                GattError::WriteNotPermitted,
+                characteristic.write_ext(data, &write_req),
+            )
+            .await
     }
 
     async fn gatt_characteristic_subscribe(
@@ -538,38 +787,59 @@ impl BackendSession for LinuxSession {
         characteristic_handle: CharacteristicHandle,
     ) -> Result<()> {
         let peripheral = self.linux_peripheral_from_handle(peripheral_handle)?;
-        let characteristic = peripheral
-            .inner
-            .read()
-            .unwrap()
-            .gatt_characteristics
-            .get(&characteristic_handle)
-            .ok_or(Error::InvalidStateReference)?
-            .clone();
-        let notify_stream = characteristic.notify().await?;
-        let backend_bus = self.backend_bus.clone();
-        tokio::spawn(async move {
-            pin_mut!(notify_stream);
-            while let Some(value) = notify_stream.next().await {
-                let _ = backend_bus.send(BackendEvent::GattCharacteristicNotify {
-                    peripheral_handle,
-                    service_handle,
-                    characteristic_handle,
-                    value,
-                });
-            }
-        });
-        Ok(())
+        let characteristic = peripheral.characteristic(characteristic_handle)?;
+        peripheral
+            .gatt_operation(GattError::Unsupported, async {
+                let subscriptions = &peripheral.link.subscriptions;
+                if subscriptions
+                    .lock()
+                    .unwrap()
+                    .contains_key(&characteristic_handle)
+                {
+                    return Ok(());
+                }
+                let notify_stream = characteristic.notify().await?;
+                let backend_bus = self.backend_bus.clone();
+                let task = Task(tokio::spawn(async move {
+                    pin_mut!(notify_stream);
+                    while let Some(value) = notify_stream.next().await {
+                        let _ = backend_bus.send(BackendEvent::GattCharacteristicNotify {
+                            peripheral_handle,
+                            service_handle,
+                            characteristic_handle,
+                            value,
+                        });
+                    }
+                }));
+                subscriptions
+                    .lock()
+                    .unwrap()
+                    .insert(characteristic_handle, task);
+                Ok(())
+            })
+            .await
     }
 
     async fn gatt_characteristic_unsubscribe(
-        &self, peripheral_handle: PeripheralHandle, service_handle: ServiceHandle,
+        &self, peripheral_handle: PeripheralHandle, _service_handle: ServiceHandle,
         characteristic_handle: CharacteristicHandle,
     ) -> Result<()> {
-        // Dropping the stream from notify() stops notifications.
-        // We need a way to manage the lifetime of the notification stream task.
-        // For now, this is a no-op.
-        Ok(())
+        let peripheral = self.linux_peripheral_from_handle(peripheral_handle)?;
+        peripheral
+            .gatt_operation(GattError::Unsupported, async {
+                let task = peripheral
+                    .link
+                    .subscriptions
+                    .lock()
+                    .unwrap()
+                    .remove(&characteristic_handle);
+                // Dropping the stream of values tells BlueZ to stop notifications
+                if let Some(task) = task {
+                    task.stop().await;
+                }
+                Ok(())
+            })
+            .await
     }
 
     async fn gatt_characteristic_discover_descriptors(
@@ -577,17 +847,17 @@ impl BackendSession for LinuxSession {
         characteristic_handle: CharacteristicHandle,
     ) -> Result<()> {
         let peripheral = self.linux_peripheral_from_handle(peripheral_handle)?;
-        let characteristic = peripheral
-            .inner
-            .read()
-            .unwrap()
-            .gatt_characteristics
-            .get(&characteristic_handle)
-            .ok_or(Error::InvalidStateReference)?
-            .clone();
-        let descriptors = characteristic.descriptors().await?;
-        for desc in descriptors {
-            let uuid = desc.uuid().await?;
+        let characteristic = peripheral.characteristic(characteristic_handle)?;
+        let descriptors = peripheral
+            .gatt_operation(GattError::Unsupported, async {
+                let mut descriptors = vec![];
+                for desc in characteristic.descriptors().await? {
+                    descriptors.push((desc.uuid().await?, desc));
+                }
+                Ok(descriptors)
+            })
+            .await?;
+        for (uuid, desc) in descriptors {
             let descriptor_handle = DescriptorHandle(desc.id() as u32);
             peripheral
                 .inner
@@ -620,15 +890,10 @@ impl BackendSession for LinuxSession {
         cache_mode: crate::CacheMode,
     ) -> Result<Vec<u8>> {
         let peripheral = self.linux_peripheral_from_handle(peripheral_handle)?;
-        let descriptor = peripheral
-            .inner
-            .read()
-            .unwrap()
-            .gatt_descriptors
-            .get(&descriptor_handle)
-            .ok_or(Error::InvalidStateReference)?
-            .clone();
-        Ok(descriptor.read().await?)
+        let descriptor = peripheral.descriptor(descriptor_handle)?;
+        peripheral
+            .gatt_operation(GattError::ReadNotPermitted, descriptor.read())
+            .await
     }
     async fn gatt_descriptor_write(
         &self, peripheral_handle: PeripheralHandle, service_handle: ServiceHandle,
@@ -636,16 +901,10 @@ impl BackendSession for LinuxSession {
         data: &[u8],
     ) -> Result<()> {
         let peripheral = self.linux_peripheral_from_handle(peripheral_handle)?;
-        let descriptor = peripheral
-            .inner
-            .read()
-            .unwrap()
-            .gatt_descriptors
-            .get(&descriptor_handle)
-            .ok_or(Error::InvalidStateReference)?
-            .clone();
-        descriptor.write(data).await?;
-        Ok(())
+        let descriptor = peripheral.descriptor(descriptor_handle)?;
+        peripheral
+            .gatt_operation(GattError::WriteNotPermitted, descriptor.write(data))
+            .await
     }
 
     fn flush(&self, id: u32) -> Result<()> {
@@ -688,5 +947,73 @@ impl From<bluer::gatt::CharacteristicFlags> for CharacteristicProperties {
             props |= CharacteristicProperties::WRITABLE_AUXILIARIES;
         }
         props
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn map(kind: bluer::ErrorKind, message: &str) -> Error {
+        let err = bluer::Error {
+            kind,
+            message: message.to_string(),
+        };
+        map_gatt_error(err, GattError::ReadNotPermitted)
+    }
+
+    #[test]
+    fn gatt_errors_keep_their_meaning() {
+        use bluer::ErrorKind::*;
+        assert!(matches!(
+            map(NotPermitted, "Read not permitted"),
+            Error::PeripheralGattProtocolError(GattError::ReadNotPermitted)
+        ));
+        assert!(matches!(
+            map(NotPermitted, "Not paired"),
+            Error::PeripheralGattProtocolError(GattError::InsufficientAuthentication)
+        ));
+        assert!(matches!(
+            map(Failed, "Not connected"),
+            Error::PeripheralUnreachable
+        ));
+        assert!(matches!(map(Failed, "Unlikely"), Error::Other(_)));
+    }
+
+    #[tokio::test]
+    async fn disconnecting_ends_operations_and_subscriptions() {
+        let (backend_bus, mut events) = mpsc::unbounded_channel();
+        let link = LinuxLink::new();
+        let inner = StdRwLock::new(LinuxPeripheralInner {
+            gatt_services: DashMap::new(),
+            gatt_characteristics: DashMap::new(),
+            gatt_descriptors: DashMap::new(),
+        });
+        let (alive, mut dropped) = mpsc::unbounded_channel::<()>();
+        *link.monitor.lock().unwrap() = Some(Task(tokio::spawn(std::future::pending())));
+        let subscription = Task(tokio::spawn(async move {
+            let _alive = alive;
+            std::future::pending().await
+        }));
+        link.subscriptions
+            .lock()
+            .unwrap()
+            .insert(CharacteristicHandle(1), subscription);
+
+        let (operation, ()) = tokio::join!(
+            link.until_disconnected(std::future::pending::<()>()),
+            async { on_disconnected(PeripheralHandle(1), &link, &inner, &backend_bus) }
+        );
+        assert!(operation.is_none());
+        assert!(!link.is_connected());
+        assert!(dropped.recv().await.is_none());
+
+        // Only the first of these is reported
+        on_disconnected(PeripheralHandle(1), &link, &inner, &backend_bus);
+        assert!(matches!(
+            events.try_recv(),
+            Ok(BackendEvent::PeripheralDisconnected { .. })
+        ));
+        assert!(events.try_recv().is_err());
     }
 }
