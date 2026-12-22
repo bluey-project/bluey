@@ -255,7 +255,7 @@ pub enum GattError {
     #[error("Read Not Permitted")]
     ReadNotPermitted,
 
-    #[error("Read Not Permitted")]
+    #[error("Write Not Permitted")]
     WriteNotPermitted,
 
     #[error("Unsupported request")]

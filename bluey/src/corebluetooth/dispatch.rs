@@ -22,22 +22,25 @@ use crate::corebluetooth::advertisement::{
     AdvertisementDataKey, AdvertisementDataParser, AdvertisementValue,
 };
 use crate::corebluetooth::dispatch_specific::{DispatchExt, DispatchSpecific};
+use crate::corebluetooth::pending::PendingRequests;
 use crate::corebluetooth::uuid_ext::UuidExt;
 use crate::uuid::BluetoothUuid;
 
 use objc2_core_bluetooth::{
-    CBCentralManager, CBCentralManagerDelegate, CBCharacteristic, CBManagerState, CBPeripheral,
-    CBPeripheralDelegate, CBService, CBUUID,
+    CBATTError, CBATTErrorDomain, CBCentralManager, CBCentralManagerDelegate, CBCharacteristic,
+    CBError, CBErrorDomain, CBManagerState, CBPeripheral, CBPeripheralDelegate, CBPeripheralState,
+    CBService, CBUUID,
 };
 use objc2_foundation::{
-    MainThreadMarker, NSArray, NSData, NSDictionary, NSNumber, NSObject, NSObjectProtocol, NSString,
+    MainThreadMarker, NSArray, NSData, NSDictionary, NSError, NSNumber, NSObject, NSObjectProtocol,
+    NSString,
 };
 
 use crate::characteristic::WriteType;
 use crate::session::{BackendSession, Filter};
 use crate::{
     Address, AddressType, BackendEvent, BackendPeripheralProperty, CacheMode, CharacteristicHandle,
-    DescriptorHandle, Error, PeripheralHandle, Result, ServiceHandle, State,
+    DescriptorHandle, Error, GattError, PeripheralHandle, Result, ServiceHandle, State,
 };
 use anyhow;
 
@@ -145,6 +148,82 @@ pub enum InternalEvent {
     },
 }
 
+/// Many characteristics have descriptors with the same UUID, so the handle has to
+/// identify the whole path to the descriptor.
+pub(crate) fn descriptor_handle_for(
+    identifier: &str, service_uuid: Uuid, characteristic_uuid: Uuid, descriptor_uuid: Uuid,
+) -> DescriptorHandle {
+    let mut hasher = DefaultHasher::new();
+    (
+        identifier,
+        service_uuid,
+        characteristic_uuid,
+        descriptor_uuid,
+    )
+        .hash(&mut hasher);
+    DescriptorHandle(hasher.finish() as u32)
+}
+
+fn to_bluey_error(context: &str, error: &NSError) -> Error {
+    let domain = error.domain();
+    let code = error.code();
+    if &*domain == unsafe { CBATTErrorDomain } {
+        let gatt_error = match CBATTError(code) {
+            CBATTError::ReadNotPermitted => GattError::ReadNotPermitted,
+            CBATTError::WriteNotPermitted => GattError::WriteNotPermitted,
+            CBATTError::InsufficientAuthentication => GattError::InsufficientAuthentication,
+            CBATTError::InsufficientAuthorization => GattError::InsufficientAuthorization,
+            CBATTError::InsufficientEncryption => GattError::InsufficientEncryption,
+            CBATTError::RequestNotSupported => GattError::Unsupported,
+            _ => GattError::GeneralFailure(error.localizedDescription().to_string()),
+        };
+        return Error::PeripheralGattProtocolError(gatt_error);
+    }
+    if &*domain == unsafe { CBErrorDomain } {
+        if let CBError::NotConnected
+        | CBError::PeripheralDisconnected
+        | CBError::ConnectionTimeout = CBError(code)
+        {
+            return Error::PeripheralUnreachable;
+        }
+    }
+    Error::Other(anyhow::anyhow!(
+        "{context}: {}",
+        error.localizedDescription()
+    ))
+}
+
+/// CoreBluetooth parses the values of standard descriptors, so convert them back
+/// to the bytes that were sent over the air.
+fn descriptor_value_to_bytes(value: &AnyObject) -> Result<Vec<u8>> {
+    if let Some(data) = value.downcast_ref::<NSData>() {
+        Ok(data.to_vec())
+    } else if let Some(string) = value.downcast_ref::<NSString>() {
+        Ok(string.to_string().into_bytes())
+    } else if let Some(number) = value.downcast_ref::<NSNumber>() {
+        // Extended properties and client / server configuration are all 16-bit
+        Ok(number.unsignedShortValue().to_le_bytes().to_vec())
+    } else {
+        Err(Error::Other(anyhow::anyhow!(
+            "Unexpected descriptor value type: {}",
+            value.class().name().to_string_lossy()
+        )))
+    }
+}
+
+/// Fails the request if the peripheral isn't connected, since CoreBluetooth
+/// would ignore it without calling back.
+fn require_connected<T>(
+    peripheral: &CBPeripheral, response_tx: oneshot::Sender<Result<T>>,
+) -> Option<oneshot::Sender<Result<T>>> {
+    if unsafe { peripheral.state() } == CBPeripheralState::Connected {
+        Some(response_tx)
+    } else {
+        let _ = response_tx.send(Err(Error::PeripheralUnreachable));
+        None
+    }
+}
+
 // Core Bluetooth delegates (CBCentralManagerDelegate and CBPeripheralDelegate)
 define_class!(
     #[derive(Debug)]
@@ -225,12 +304,14 @@ define_class!(
             // Complete pending connect request and send connection event to bridge task
             DispatchSpecific::<BluetoothDispatchState>::with_mut(|dispatch_state| {
                 // Complete pending connect request if exists
-                if let Some(response_tx) =
-                    dispatch_state.pending_connect_requests.remove(&identifier)
-                {
-                    let _ = response_tx.send(Ok(()));
-                } else {
+                let waiting = dispatch_state
+                    .pending_connect_requests
+                    .take_all(&identifier);
+                if waiting.is_empty() {
                     log::warn!("Received connection success for peripheral {} but no pending request found", identifier);
+                }
+                for response_tx in waiting {
+                    let _ = response_tx.send(Ok(()));
                 }
 
                 // Send connection event to bridge task
@@ -261,21 +342,25 @@ define_class!(
 
             // Complete pending disconnect request and send disconnection event to bridge task
             DispatchSpecific::<BluetoothDispatchState>::with_mut(|dispatch_state| {
-                // Complete pending disconnect request if exists
-                if let Some(response_tx) = dispatch_state
+                // CoreBluetooth reports an error if we didn't initiate the disconnect, but
+                // either way the peripheral ends up disconnected as requested.
+                let waiting = dispatch_state
                     .pending_disconnect_requests
-                    .remove(&identifier)
-                {
-                    let result = if error_string.is_some() {
-                        // Note: In CoreBluetooth, disconnection with error might still be considered successful
-                        // depending on whether it was initiated by us or the remote device
-                        Ok(())
-                    } else {
-                        Ok(())
-                    };
-                    let _ = response_tx.send(result);
-                } else {
+                    .take_all(&identifier);
+                if waiting.is_empty() {
                     log::debug!("Received disconnection for peripheral {} (no pending request, likely initiated by remote)", identifier);
+                }
+                for response_tx in waiting {
+                    let _ = response_tx.send(Ok(()));
+                }
+
+                // CoreBluetooth won't call back for anything that was still in progress.
+                dispatch_state.fail_gatt_requests(&identifier);
+                // Keep waiting if a new connection has already been requested.
+                if unsafe { peripheral.state() } == CBPeripheralState::Disconnected {
+                    dispatch_state
+                        .pending_connect_requests
+                        .fail_peripheral(&identifier, || Error::PeripheralUnreachable);
                 }
 
                 // Send disconnection event to bridge task
@@ -304,19 +389,21 @@ define_class!(
             // Complete pending connect request and send connection failed event to bridge task
             DispatchSpecific::<BluetoothDispatchState>::with_mut(|dispatch_state| {
                 // Complete pending connect request if exists
-                if let Some(response_tx) =
-                    dispatch_state.pending_connect_requests.remove(&identifier)
-                {
-                    let result = if let Some(err) = &error_string {
-                        Err(Error::Other(anyhow::anyhow!("Connection failed: {}", err)))
+                let waiting = dispatch_state
+                    .pending_connect_requests
+                    .take_all(&identifier);
+                if waiting.is_empty() {
+                    log::warn!("Received connection failure for peripheral {} but no pending request found", identifier);
+                }
+                for response_tx in waiting {
+                    let result = if let Some(err) = error {
+                        Err(to_bluey_error("Connection failed", err))
                     } else {
                         Err(Error::Other(anyhow::anyhow!(
                             "Connection failed: Unknown error"
                         )))
                     };
                     let _ = response_tx.send(result);
-                } else {
-                    log::warn!("Received connection failure for peripheral {} but no pending request found", identifier);
                 }
 
                 // Send connection failed event to bridge task
@@ -354,19 +441,21 @@ define_class!(
             // Complete pending RSSI request and optionally send event to bridge task
             DispatchSpecific::<BluetoothDispatchState>::with_mut(|dispatch_state| {
                 // Complete pending request if exists
-                if let Some(response_tx) = dispatch_state.pending_rssi_requests.remove(&identifier)
-                {
-                    let result = if let Some(err) = &error_string {
-                        Err(Error::Other(anyhow::anyhow!("RSSI read failed: {}", err)))
-                    } else {
-                        Ok(rssi_value)
-                    };
-                    let _ = response_tx.send(result);
-                } else {
+                // CoreBluetooth only calls back once for overlapping RSSI requests
+                let waiting = dispatch_state.pending_rssi_requests.take_all(&identifier);
+                if waiting.is_empty() {
                     log::warn!(
                         "Received RSSI response for peripheral {} but no pending request found",
                         identifier
                     );
+                }
+                for response_tx in waiting {
+                    let result = if let Some(err) = error {
+                        Err(to_bluey_error("RSSI read failed", err))
+                    } else {
+                        Ok(rssi_value)
+                    };
+                    let _ = response_tx.send(result);
                 }
 
                 // Optionally send event to bridge task for logging
@@ -403,13 +492,10 @@ define_class!(
                 // Complete pending request if exists
                 if let Some(response_tx) = dispatch_state
                     .pending_service_discovery_requests
-                    .remove(&identifier)
+                    .take_next(&identifier)
                 {
-                    let result = if let Some(err) = &error_string {
-                        Err(Error::Other(anyhow::anyhow!(
-                            "Service discovery failed: {}",
-                            err
-                        )))
+                    let result = if let Some(err) = error {
+                        Err(to_bluey_error("Service discovery failed", err))
                     } else {
                         Ok(())
                     };
@@ -505,13 +591,10 @@ define_class!(
                 let request_key = format!("{}:{}", identifier, service_uuid);
                 if let Some(response_tx) = dispatch_state
                     .pending_characteristic_discovery_requests
-                    .remove(&request_key)
+                    .take_next(&request_key)
                 {
-                    let result = if let Some(err) = &error_string {
-                        Err(Error::Other(anyhow::anyhow!(
-                            "Characteristic discovery failed: {}",
-                            err
-                        )))
+                    let result = if let Some(err) = error {
+                        Err(to_bluey_error("Characteristic discovery failed", err))
                     } else {
                         Ok(())
                     };
@@ -607,13 +690,10 @@ define_class!(
                 let request_key = format!("{}:{}", identifier, service_uuid);
                 if let Some(response_tx) = dispatch_state
                     .pending_included_service_discovery_requests
-                    .remove(&request_key)
+                    .take_next(&request_key)
                 {
-                    let result = if let Some(err) = &error_string {
-                        Err(Error::Other(anyhow::anyhow!(
-                            "Included service discovery failed: {}",
-                            err
-                        )))
+                    let result = if let Some(err) = error {
+                        Err(to_bluey_error("Included service discovery failed", err))
                     } else {
                         Ok(())
                     };
@@ -712,13 +792,10 @@ define_class!(
                     format!("{}:{}:{}", identifier, service_uuid, characteristic_uuid);
                 if let Some(response_tx) = dispatch_state
                     .pending_characteristic_read_requests
-                    .remove(&request_key)
+                    .take_next(&request_key)
                 {
-                    let result = if let Some(err) = &error_string {
-                        Err(Error::Other(anyhow::anyhow!(
-                            "Characteristic read failed: {}",
-                            err
-                        )))
+                    let result = if let Some(err) = error {
+                        Err(to_bluey_error("Characteristic read failed", err))
                     } else {
                         Ok(data.clone())
                     };
@@ -774,13 +851,10 @@ define_class!(
                     format!("{}:{}:{}", identifier, service_uuid, characteristic_uuid);
                 if let Some(response_tx) = dispatch_state
                     .pending_characteristic_write_requests
-                    .remove(&request_key)
+                    .take_next(&request_key)
                 {
-                    let result = if let Some(err) = &error_string {
-                        Err(Error::Other(anyhow::anyhow!(
-                            "Characteristic write failed: {}",
-                            err
-                        )))
+                    let result = if let Some(err) = error {
+                        Err(to_bluey_error("Characteristic write failed", err))
                     } else {
                         Ok(())
                     };
@@ -833,13 +907,10 @@ define_class!(
                 // Check for subscribe request first
                 if let Some(response_tx) = dispatch_state
                     .pending_characteristic_subscribe_requests
-                    .remove(&request_key)
+                    .take_next(&request_key)
                 {
-                    let result = if let Some(err) = &error_string {
-                        Err(Error::Other(anyhow::anyhow!(
-                            "Characteristic subscription failed: {}",
-                            err
-                        )))
+                    let result = if let Some(err) = error {
+                        Err(to_bluey_error("Characteristic subscription failed", err))
                     } else if is_notifying {
                         Ok(())
                     } else {
@@ -850,13 +921,10 @@ define_class!(
                 // Check for unsubscribe request
                 else if let Some(response_tx) = dispatch_state
                     .pending_characteristic_unsubscribe_requests
-                    .remove(&request_key)
+                    .take_next(&request_key)
                 {
-                    let result = if let Some(err) = &error_string {
-                        Err(Error::Other(anyhow::anyhow!(
-                            "Characteristic unsubscription failed: {}",
-                            err
-                        )))
+                    let result = if let Some(err) = error {
+                        Err(to_bluey_error("Characteristic unsubscription failed", err))
                     } else if !is_notifying {
                         Ok(())
                     } else {
@@ -916,13 +984,10 @@ define_class!(
                     format!("{}:{}:{}", identifier, service_uuid, characteristic_uuid);
                 if let Some(response_tx) = dispatch_state
                     .pending_descriptor_discovery_requests
-                    .remove(&request_key)
+                    .take_next(&request_key)
                 {
-                    let result = if let Some(err) = &error_string {
-                        Err(Error::Other(anyhow::anyhow!(
-                            "Descriptor discovery failed: {}",
-                            err
-                        )))
+                    let result = if let Some(err) = error {
+                        Err(to_bluey_error("Descriptor discovery failed", err))
                     } else {
                         Ok(())
                     };
@@ -942,12 +1007,12 @@ define_class!(
                                 let descriptor_uuid =
                                     Uuid::from_cbuuid(unsafe { &cb_descriptor.UUID() });
                                 {
-                                    // Generate descriptor handle using UUID hash for consistency
-                                    let mut descriptor_hasher =
-                                        std::collections::hash_map::DefaultHasher::new();
-                                    descriptor_uuid.hash(&mut descriptor_hasher);
-                                    let descriptor_handle =
-                                        DescriptorHandle(descriptor_hasher.finish() as u32);
+                                    let descriptor_handle = descriptor_handle_for(
+                                        &identifier,
+                                        service_uuid,
+                                        characteristic_uuid,
+                                        descriptor_uuid,
+                                    );
 
                                     // Store the descriptor by handle for later read/write operations
                                     dispatch_state
@@ -1013,19 +1078,14 @@ define_class!(
             }
 
             // Get descriptor data
-            let data = if error_string.is_none() {
-                if let Some(value) = unsafe { descriptor.value() } {
-                    if let Some(ns_data) = value.downcast_ref::<objc2_foundation::NSData>() {
-                        ns_data.to_vec()
-                    } else {
-                        Vec::new()
-                    }
-                } else {
-                    Vec::new()
-                }
-            } else {
-                Vec::new()
+            let result = match error {
+                Some(err) => Err(to_bluey_error("Descriptor read failed", err)),
+                None => match unsafe { descriptor.value() } {
+                    Some(value) => descriptor_value_to_bytes(&value),
+                    None => Ok(Vec::new()),
+                },
             };
+            let data = result.as_ref().cloned().unwrap_or_default();
 
             // Complete pending descriptor read request and send event to bridge task
             DispatchSpecific::<BluetoothDispatchState>::with_mut(|dispatch_state| {
@@ -1036,16 +1096,8 @@ define_class!(
                 );
                 if let Some(response_tx) = dispatch_state
                     .pending_descriptor_read_requests
-                    .remove(&request_key)
+                    .take_next(&request_key)
                 {
-                    let result = if let Some(err) = &error_string {
-                        Err(Error::Other(anyhow::anyhow!(
-                            "Descriptor read failed: {}",
-                            err
-                        )))
-                    } else {
-                        Ok(data.clone())
-                    };
                     let _ = response_tx.send(result);
                 } else {
                     log::warn!("Received descriptor read response for peripheral {} service {} characteristic {} descriptor {} but no pending request found", identifier, service_uuid, characteristic_uuid, descriptor_uuid);
@@ -1104,13 +1156,10 @@ define_class!(
                 );
                 if let Some(response_tx) = dispatch_state
                     .pending_descriptor_write_requests
-                    .remove(&request_key)
+                    .take_next(&request_key)
                 {
-                    let result = if let Some(err) = &error_string {
-                        Err(Error::Other(anyhow::anyhow!(
-                            "Descriptor write failed: {}",
-                            err
-                        )))
+                    let result = if let Some(err) = error {
+                        Err(to_bluey_error("Descriptor write failed", err))
                     } else {
                         Ok(())
                     };
@@ -1143,19 +1192,19 @@ pub struct BluetoothDispatchState {
     delegate: Retained<CoreBluetoothDelegates>,
     internal_event_tx: mpsc::UnboundedSender<InternalEvent>,
     next_peripheral_handle: AtomicU32,
-    pending_rssi_requests: HashMap<String, oneshot::Sender<Result<i16>>>,
-    pending_connect_requests: HashMap<String, oneshot::Sender<Result<()>>>,
-    pending_disconnect_requests: HashMap<String, oneshot::Sender<Result<()>>>,
-    pending_service_discovery_requests: HashMap<String, oneshot::Sender<Result<()>>>,
-    pending_characteristic_discovery_requests: HashMap<String, oneshot::Sender<Result<()>>>, // Key: "identifier:service_uuid"
-    pending_included_service_discovery_requests: HashMap<String, oneshot::Sender<Result<()>>>, // Key: "identifier:service_uuid"
-    pending_characteristic_read_requests: HashMap<String, oneshot::Sender<Result<Vec<u8>>>>, // Key: "identifier:service_uuid:characteristic_uuid"
-    pending_characteristic_write_requests: HashMap<String, oneshot::Sender<Result<()>>>, // Key: "identifier:service_uuid:characteristic_uuid"
-    pending_characteristic_subscribe_requests: HashMap<String, oneshot::Sender<Result<()>>>, // Key: "identifier:service_uuid:characteristic_uuid"
-    pending_characteristic_unsubscribe_requests: HashMap<String, oneshot::Sender<Result<()>>>, // Key: "identifier:service_uuid:characteristic_uuid"
-    pending_descriptor_discovery_requests: HashMap<String, oneshot::Sender<Result<()>>>, // Key: "identifier:service_uuid:characteristic_uuid"
-    pending_descriptor_read_requests: HashMap<String, oneshot::Sender<Result<Vec<u8>>>>, // Key: "identifier:service_uuid:characteristic_uuid:descriptor_uuid"
-    pending_descriptor_write_requests: HashMap<String, oneshot::Sender<Result<()>>>, // Key: "identifier:service_uuid:characteristic_uuid:descriptor_uuid"
+    pending_rssi_requests: PendingRequests<i16>,
+    pending_connect_requests: PendingRequests<()>,
+    pending_disconnect_requests: PendingRequests<()>,
+    pending_service_discovery_requests: PendingRequests<()>,
+    pending_characteristic_discovery_requests: PendingRequests<()>, // Key: "identifier:service_uuid"
+    pending_included_service_discovery_requests: PendingRequests<()>, // Key: "identifier:service_uuid"
+    pending_characteristic_read_requests: PendingRequests<Vec<u8>>, // Key: "identifier:service_uuid:characteristic_uuid"
+    pending_characteristic_write_requests: PendingRequests<()>, // Key: "identifier:service_uuid:characteristic_uuid"
+    pending_characteristic_subscribe_requests: PendingRequests<()>, // Key: "identifier:service_uuid:characteristic_uuid"
+    pending_characteristic_unsubscribe_requests: PendingRequests<()>, // Key: "identifier:service_uuid:characteristic_uuid"
+    pending_descriptor_discovery_requests: PendingRequests<()>, // Key: "identifier:service_uuid:characteristic_uuid"
+    pending_descriptor_read_requests: PendingRequests<Vec<u8>>, // Key: "identifier:service_uuid:characteristic_uuid:descriptor_uuid"
+    pending_descriptor_write_requests: PendingRequests<()>, // Key: "identifier:service_uuid:characteristic_uuid:descriptor_uuid"
     peripherals_by_handle: HashMap<PeripheralHandle, Retained<CBPeripheral>>,
     services_by_handle: HashMap<ServiceHandle, Retained<CBService>>, // For characteristic discovery
     characteristics_by_handle: HashMap<CharacteristicHandle, Retained<CBCharacteristic>>, // For characteristic read/write
@@ -1173,25 +1222,52 @@ impl BluetoothDispatchState {
             delegate,
             internal_event_tx,
             next_peripheral_handle: AtomicU32::new(1),
-            pending_rssi_requests: HashMap::new(),
-            pending_connect_requests: HashMap::new(),
-            pending_disconnect_requests: HashMap::new(),
-            pending_service_discovery_requests: HashMap::new(),
-            pending_characteristic_discovery_requests: HashMap::new(),
-            pending_included_service_discovery_requests: HashMap::new(),
-            pending_characteristic_read_requests: HashMap::new(),
-            pending_characteristic_write_requests: HashMap::new(),
-            pending_characteristic_subscribe_requests: HashMap::new(),
-            pending_characteristic_unsubscribe_requests: HashMap::new(),
-            pending_descriptor_discovery_requests: HashMap::new(),
-            pending_descriptor_read_requests: HashMap::new(),
-            pending_descriptor_write_requests: HashMap::new(),
+            pending_rssi_requests: PendingRequests::default(),
+            pending_connect_requests: PendingRequests::default(),
+            pending_disconnect_requests: PendingRequests::default(),
+            pending_service_discovery_requests: PendingRequests::default(),
+            pending_characteristic_discovery_requests: PendingRequests::default(),
+            pending_included_service_discovery_requests: PendingRequests::default(),
+            pending_characteristic_read_requests: PendingRequests::default(),
+            pending_characteristic_write_requests: PendingRequests::default(),
+            pending_characteristic_subscribe_requests: PendingRequests::default(),
+            pending_characteristic_unsubscribe_requests: PendingRequests::default(),
+            pending_descriptor_discovery_requests: PendingRequests::default(),
+            pending_descriptor_read_requests: PendingRequests::default(),
+            pending_descriptor_write_requests: PendingRequests::default(),
             peripherals_by_handle: HashMap::new(),
             services_by_handle: HashMap::new(),
             characteristics_by_handle: HashMap::new(),
             descriptors_by_handle: HashMap::new(),
             peripherals_by_identifier: HashMap::new(),
         }
+    }
+
+    /// Fails all requests that need a connection to the given peripheral
+    fn fail_gatt_requests(&mut self, identifier: &str) {
+        let error = || Error::PeripheralUnreachable;
+        self.pending_rssi_requests
+            .fail_peripheral(identifier, error);
+        self.pending_service_discovery_requests
+            .fail_peripheral(identifier, error);
+        self.pending_characteristic_discovery_requests
+            .fail_peripheral(identifier, error);
+        self.pending_included_service_discovery_requests
+            .fail_peripheral(identifier, error);
+        self.pending_characteristic_read_requests
+            .fail_peripheral(identifier, error);
+        self.pending_characteristic_write_requests
+            .fail_peripheral(identifier, error);
+        self.pending_characteristic_subscribe_requests
+            .fail_peripheral(identifier, error);
+        self.pending_characteristic_unsubscribe_requests
+            .fail_peripheral(identifier, error);
+        self.pending_descriptor_discovery_requests
+            .fail_peripheral(identifier, error);
+        self.pending_descriptor_read_requests
+            .fail_peripheral(identifier, error);
+        self.pending_descriptor_write_requests
+            .fail_peripheral(identifier, error);
     }
 
     fn central_manager(&self) -> &Retained<CBCentralManager> {
@@ -1281,10 +1357,13 @@ impl BluetoothDispatchState {
     ) -> Result<()> {
         // Look up peripheral by handle
         if let Some(peripheral) = self.peripherals_by_handle.get(&peripheral_handle) {
+            let Some(response_tx) = require_connected(peripheral, response_tx) else {
+                return Ok(());
+            };
             let identifier = unsafe { peripheral.identifier().UUIDString().to_string() };
 
             // Store pending request
-            self.pending_rssi_requests.insert(identifier, response_tx);
+            self.pending_rssi_requests.push(identifier, response_tx);
 
             // Set delegate and trigger RSSI read
             unsafe {
@@ -1308,8 +1387,7 @@ impl BluetoothDispatchState {
             let identifier = unsafe { peripheral.identifier().UUIDString().to_string() };
 
             // Store pending request
-            self.pending_connect_requests
-                .insert(identifier, response_tx);
+            self.pending_connect_requests.push(identifier, response_tx);
 
             // Set delegate and initiate connection
             unsafe {
@@ -1333,9 +1411,23 @@ impl BluetoothDispatchState {
         if let Some(peripheral) = self.peripherals_by_handle.get(&peripheral_handle) {
             let identifier = unsafe { peripheral.identifier().UUIDString().to_string() };
 
+            // CoreBluetooth only calls back if there's an established connection
+            let state = unsafe { peripheral.state() };
+            if state == CBPeripheralState::Disconnected || state == CBPeripheralState::Connecting {
+                unsafe {
+                    self.central_manager.cancelPeripheralConnection(peripheral);
+                }
+                self.pending_connect_requests
+                    .fail_peripheral(&identifier, || {
+                        Error::Other(anyhow::anyhow!("Connection request was cancelled"))
+                    });
+                let _ = response_tx.send(Ok(()));
+                return Ok(());
+            }
+
             // Store pending request
             self.pending_disconnect_requests
-                .insert(identifier, response_tx);
+                .push(identifier, response_tx);
 
             // Initiate disconnection
             unsafe {
@@ -1359,11 +1451,14 @@ impl BluetoothDispatchState {
     ) -> Result<()> {
         // Look up peripheral by handle
         if let Some(peripheral) = self.peripherals_by_handle.get(&peripheral_handle) {
+            let Some(response_tx) = require_connected(peripheral, response_tx) else {
+                return Ok(());
+            };
             let identifier = unsafe { peripheral.identifier().UUIDString().to_string() };
 
             // Store pending request
             self.pending_service_discovery_requests
-                .insert(identifier, response_tx);
+                .push(identifier, response_tx);
 
             // Convert service UUIDs to CoreBluetooth format if provided
             let service_array = if let Some(uuids) = service_uuids {
@@ -1408,6 +1503,9 @@ impl BluetoothDispatchState {
                 return Ok(());
             }
         };
+        let Some(response_tx) = require_connected(peripheral, response_tx) else {
+            return Ok(());
+        };
 
         let service = match self.services_by_handle.get(&service_handle) {
             Some(s) => s,
@@ -1423,7 +1521,7 @@ impl BluetoothDispatchState {
         // Store pending request with composite key
         let request_key = format!("{}:{}", identifier, service_uuid);
         self.pending_characteristic_discovery_requests
-            .insert(request_key, response_tx);
+            .push(request_key, response_tx);
 
         // Set delegate and initiate characteristic discovery
         unsafe {
@@ -1451,6 +1549,9 @@ impl BluetoothDispatchState {
                 return Ok(());
             }
         };
+        let Some(response_tx) = require_connected(peripheral, response_tx) else {
+            return Ok(());
+        };
         let service = match self.services_by_handle.get(&service_handle) {
             Some(s) => s,
             None => {
@@ -1464,7 +1565,7 @@ impl BluetoothDispatchState {
         // Store pending request with composite key
         let request_key = format!("{}:{}", identifier, service_uuid);
         self.pending_included_service_discovery_requests
-            .insert(request_key, response_tx);
+            .push(request_key, response_tx);
 
         // Set delegate and initiate included service discovery
         unsafe {
@@ -1492,6 +1593,9 @@ impl BluetoothDispatchState {
                 return Ok(());
             }
         };
+        let Some(response_tx) = require_connected(peripheral, response_tx) else {
+            return Ok(());
+        };
         let service = match self.services_by_handle.get(&service_handle) {
             Some(s) => s,
             None => {
@@ -1514,7 +1618,7 @@ impl BluetoothDispatchState {
         // Store pending request with composite key
         let request_key = format!("{}:{}:{}", identifier, service_uuid, characteristic_uuid);
         self.pending_characteristic_read_requests
-            .insert(request_key, response_tx);
+            .push(request_key, response_tx);
 
         // Set delegate and initiate characteristic read
         unsafe {
@@ -1543,6 +1647,9 @@ impl BluetoothDispatchState {
                 let _ = response_tx.send(Err(Error::InvalidStateReference));
                 return Ok(());
             }
+        };
+        let Some(response_tx) = require_connected(peripheral, response_tx) else {
+            return Ok(());
         };
         let service = match self.services_by_handle.get(&service_handle) {
             Some(s) => s,
@@ -1583,7 +1690,7 @@ impl BluetoothDispatchState {
                 let request_key =
                     format!("{}:{}:{}", identifier, service_uuid, characteristic_uuid);
                 self.pending_characteristic_write_requests
-                    .insert(request_key, response_tx);
+                    .push(request_key, response_tx);
 
                 // Set delegate and initiate characteristic write
                 unsafe {
@@ -1627,6 +1734,9 @@ impl BluetoothDispatchState {
                 return Ok(());
             }
         };
+        let Some(response_tx) = require_connected(peripheral, response_tx) else {
+            return Ok(());
+        };
         let service = match self.services_by_handle.get(&service_handle) {
             Some(s) => s,
             None => {
@@ -1649,7 +1759,7 @@ impl BluetoothDispatchState {
         // Store pending request with composite key
         let request_key = format!("{}:{}:{}", identifier, service_uuid, characteristic_uuid);
         self.pending_characteristic_subscribe_requests
-            .insert(request_key, response_tx);
+            .push(request_key, response_tx);
 
         // Set delegate and initiate characteristic subscription
         unsafe {
@@ -1673,6 +1783,9 @@ impl BluetoothDispatchState {
                 return Ok(());
             }
         };
+        let Some(response_tx) = require_connected(peripheral, response_tx) else {
+            return Ok(());
+        };
         let service = match self.services_by_handle.get(&service_handle) {
             Some(s) => s,
             None => {
@@ -1695,7 +1808,7 @@ impl BluetoothDispatchState {
         // Store pending request with composite key
         let request_key = format!("{}:{}:{}", identifier, service_uuid, characteristic_uuid);
         self.pending_characteristic_unsubscribe_requests
-            .insert(request_key, response_tx);
+            .push(request_key, response_tx);
 
         // Set delegate and initiate characteristic unsubscription
         unsafe {
@@ -1719,6 +1832,9 @@ impl BluetoothDispatchState {
                 return Ok(());
             }
         };
+        let Some(response_tx) = require_connected(peripheral, response_tx) else {
+            return Ok(());
+        };
         let service = match self.services_by_handle.get(&service_handle) {
             Some(s) => s,
             None => {
@@ -1741,7 +1857,7 @@ impl BluetoothDispatchState {
         // Store pending request with composite key
         let request_key = format!("{}:{}:{}", identifier, service_uuid, characteristic_uuid);
         self.pending_descriptor_discovery_requests
-            .insert(request_key, response_tx);
+            .push(request_key, response_tx);
 
         // Set delegate and initiate descriptor discovery
         unsafe {
@@ -1770,6 +1886,9 @@ impl BluetoothDispatchState {
                 let _ = response_tx.send(Err(Error::InvalidStateReference));
                 return Ok(());
             }
+        };
+        let Some(response_tx) = require_connected(peripheral, response_tx) else {
+            return Ok(());
         };
         let service = match self.services_by_handle.get(&service_handle) {
             Some(s) => s,
@@ -1804,7 +1923,7 @@ impl BluetoothDispatchState {
             identifier, service_uuid, characteristic_uuid, descriptor_uuid
         );
         self.pending_descriptor_read_requests
-            .insert(request_key, response_tx);
+            .push(request_key, response_tx);
 
         // Set delegate and initiate descriptor read
         unsafe {
@@ -1828,6 +1947,9 @@ impl BluetoothDispatchState {
                 let _ = response_tx.send(Err(Error::InvalidStateReference));
                 return Ok(());
             }
+        };
+        let Some(response_tx) = require_connected(peripheral, response_tx) else {
+            return Ok(());
         };
         let service = match self.services_by_handle.get(&service_handle) {
             Some(s) => s,
@@ -1862,7 +1984,7 @@ impl BluetoothDispatchState {
             identifier, service_uuid, characteristic_uuid, descriptor_uuid
         );
         self.pending_descriptor_write_requests
-            .insert(request_key, response_tx);
+            .push(request_key, response_tx);
 
         // Create NSData from the data
         let ns_data = unsafe { objc2_foundation::NSData::with_bytes(&data) };

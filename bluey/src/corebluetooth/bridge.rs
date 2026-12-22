@@ -22,7 +22,7 @@ use crate::corebluetooth::advertisement::{
     AdvertisementDataKey, AdvertisementDataParser, AdvertisementValue,
 };
 use crate::corebluetooth::dispatch::{
-    BluetoothDispatchState, CoreBluetoothDelegates, InternalEvent,
+    descriptor_handle_for, BluetoothDispatchState, CoreBluetoothDelegates, InternalEvent,
 };
 use crate::corebluetooth::dispatch_specific::{DispatchExt, DispatchSpecific};
 use crate::corebluetooth::uuid_ext::UuidExt;
@@ -668,10 +668,12 @@ pub async fn event_bridge_task(
                     let characteristic_handle =
                         CharacteristicHandle(characteristic_hasher.finish() as u32);
 
-                    // Generate descriptor handle using UUID hash for consistency
-                    let mut descriptor_hasher = std::collections::hash_map::DefaultHasher::new();
-                    descriptor_uuid.hash(&mut descriptor_hasher);
-                    let descriptor_handle = DescriptorHandle(descriptor_hasher.finish() as u32);
+                    let descriptor_handle = descriptor_handle_for(
+                        &identifier,
+                        service_uuid,
+                        characteristic_uuid,
+                        descriptor_uuid,
+                    );
 
                     // Send GATT descriptor event to backend
                     if let Err(_) = backend_bus.send(BackendEvent::GattDescriptor {
