@@ -23,7 +23,7 @@ pub async fn run_gatt_checks() -> Result<u32, String> {
         .start()
         .await
         .map_err(|err| format!("{err:?}"))?;
-    let results = gatt_checks::run(&session, false, report)
+    let results = gatt_checks::run(&session, "BlueyTest", false, report)
         .await
         .map_err(|err| err.to_string())?;
     report(&format!(

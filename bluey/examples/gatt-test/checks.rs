@@ -22,6 +22,15 @@ use uuid::Uuid;
 #[cfg(target_arch = "wasm32")]
 use super::time::{sleep, timeout, Instant};
 
+/// Whether the platform can read the RSSI of a connected peripheral
+const HAS_RSSI: bool = !cfg!(any(
+    target_arch = "wasm32",
+    target_os = "linux",
+    target_os = "windows"
+));
+/// Browsers don't support these
+const HAS_INCLUDED_SERVICES: bool = !cfg!(target_arch = "wasm32");
+
 const HEART_RATE_SERVICE: Uuid = uuid_from_u16(0x180D);
 const EXTENDED_PROPERTIES: Uuid = uuid_from_u16(0x2900);
 const USER_DESCRIPTION: Uuid = uuid_from_u16(0x2901);
@@ -129,7 +138,9 @@ fn find(characteristics: &[Characteristic], uuid: Uuid) -> Characteristic {
         .clone()
 }
 
-async fn find_peripherals(session: &Session, count: usize) -> bluey::Result<Vec<Peripheral>> {
+async fn find_peripherals(
+    session: &Session, expected_name: &str, count: usize,
+) -> bluey::Result<Vec<Peripheral>> {
     let mut events = Box::pin(session.events()?);
     let mut filter = Filter::new();
     filter.add_service(HEART_RATE_SERVICE);
@@ -155,7 +166,7 @@ async fn find_peripherals(session: &Session, count: usize) -> bluey::Result<Vec<
             match events.next().await {
                 Some(Event::PeripheralFound {
                     peripheral, name, ..
-                }) if name == "BlueyTest" => found.push(peripheral),
+                }) if name == expected_name => found.push(peripheral),
                 Some(_) => {}
                 None => break,
             }
@@ -358,9 +369,10 @@ async fn test_overlapping_requests(
         echo.write_value(WriteType::WithResponse, b"one"),
         echo.write_value(WriteType::WithResponse, b"two")
     );
-    let is_web = cfg!(target_arch = "wasm32");
-    if !is_web {
+    if HAS_RSSI {
         check_overlapping!("RSSI reads", peripheral.read_rssi(), peripheral.read_rssi());
+    }
+    if HAS_INCLUDED_SERVICES {
         check_overlapping!(
             "included service discovery",
             service.discover_included_services(),
@@ -482,9 +494,7 @@ async fn test_connection(report: &mut Report, session: &Session, peripheral: &Pe
     })
     .await;
     report.check("connected event", ok, ());
-    // Browsers don't support these
-    let is_web = cfg!(target_arch = "wasm32");
-    if !is_web {
+    if HAS_RSSI {
         let r = limit(peripheral.read_rssi()).await;
         report.check("read RSSI", matches!(r, Ok(-127..=20)), r);
     }
@@ -505,7 +515,7 @@ async fn test_connection(report: &mut Report, session: &Session, peripheral: &Pe
         return;
     };
 
-    if !is_web {
+    if HAS_INCLUDED_SERVICES {
         test_included_services(report, &mut events, &service).await;
     }
 
@@ -543,10 +553,10 @@ async fn test_connection(report: &mut Report, session: &Session, peripheral: &Pe
         limit(indicate.subscribe()),
         limit(peripheral.discover_services(None)),
         limit(async {
-            if is_web {
-                Ok(0)
-            } else {
+            if HAS_RSSI {
                 peripheral.read_rssi().await
+            } else {
+                Ok(0)
             }
         }),
         limit(peripheral.disconnect())
@@ -702,13 +712,16 @@ async fn test_two(report: &mut Report, session: &Session, a: &Peripheral, b: &Pe
 }
 
 /// Runs the checks, passing each result to `log`.
+///
+/// The peripheral advertises as `BlueyTest`, but platforms might give the name of the
+/// device that it's running on instead.
 pub async fn run(
-    session: &Session, two: bool, log: fn(&str),
+    session: &Session, name: &str, two: bool, log: fn(&str),
 ) -> Result<Report, Box<dyn std::error::Error>> {
     let needed = if two { 2 } else { 1 };
-    let found = find_peripherals(session, needed).await?;
+    let found = find_peripherals(session, name, needed).await?;
     if found.len() < needed {
-        return Err(format!("Found {} of {needed} BlueyTest devices", found.len()).into());
+        return Err(format!("Found {} of {needed} devices named {name}", found.len()).into());
     }
 
     let mut report = Report {

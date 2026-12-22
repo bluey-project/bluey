@@ -45,6 +45,14 @@ machine, from the root of the repository:
 cargo run -p bluey --example gatt-test
 ```
 
+The device may be listed by its own name instead of `BlueyTest`, particularly if
+you've connected to it before. The `scan` example shows the names, and you can
+choose one with `--name`:
+
+```bash
+cargo run -p bluey --example gatt-test -- --name "My iPad"
+```
+
 With the app running on two devices, this checks that Bluey keeps them separate
 while connected to both:
 
@@ -52,5 +60,7 @@ while connected to both:
 cargo run -p bluey --example gatt-test -- --two
 ```
 
-Both exit with an error if any check fails. They have only been run on macOS, and
-the `--two` test has not yet been run with two devices.
+Both exit with an error if any check fails. They have been run on macOS,
+[in Chrome](../bluey-web-test/README.md), and [on Android](../android-test-app/README.md)
+with a simulated peripheral. They have not been run on Linux or Windows yet, or with
+two devices.

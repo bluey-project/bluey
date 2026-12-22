@@ -266,10 +266,11 @@ impl BleService {
                         },
                         #[cfg(feature = "android-test")]
                         BleRequest::RunGattChecks => {
-                            let result = crate::gatt_checks::run(&session, false, |line| {
-                                info!("BLUEY_TEST check {line}");
-                            })
-                            .await;
+                            let result =
+                                crate::gatt_checks::run(&session, "BlueyTest", false, |line| {
+                                    info!("BLUEY_TEST check {line}");
+                                })
+                                .await;
                             match result {
                                 Ok(report) => info!(
                                     "BLUEY_TEST checked passed={} failed={}",
