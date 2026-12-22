@@ -23,6 +23,7 @@ use tokio_stream::wrappers::BroadcastStream;
 
 use uuid::Uuid;
 
+use super::bearer::{Bearers, Bus};
 use crate::characteristic::{CharacteristicProperties, WriteType};
 use crate::session::{BackendSession, Filter, SessionConfig};
 use crate::{
@@ -91,6 +92,7 @@ pub(crate) struct LinuxSession {
 pub(crate) struct LinuxSessionInner {
     backend_bus: mpsc::UnboundedSender<BackendEvent>,
     session: bluer::Session,
+    bus: Bus,
     adapter: Adapter,
     device_scanner_task: Mutex<Option<(JoinHandle<()>, watch::Sender<()>)>>,
     peripherals_by_mac: DashMap<u64, PeripheralHandle>,
@@ -103,6 +105,7 @@ struct LinuxPeripheral {
     address: bluer::Address,
     peripheral_handle: PeripheralHandle,
     device: Device,
+    bearers: Bearers,
     inner: Arc<StdRwLock<LinuxPeripheralInner>>,
     link: Arc<LinuxLink>,
 }
@@ -220,11 +223,12 @@ async fn connect(
 
     // Start listening first so that we can't miss a disconnect
     let mut events = Box::pin(peripheral.device.events().await?);
+    let mut le_events = peripheral.bearers.watch().await?;
     if is_cancelled() {
         return Err(connection_cancelled());
     }
     let result = {
-        let connect = peripheral.device.connect();
+        let connect = peripheral.bearers.connect();
         pin_mut!(connect);
         loop {
             tokio::select! {
@@ -247,7 +251,7 @@ async fn connect(
     if is_cancelled() {
         // BlueZ might have been asked to disconnect before it was asked to connect
         if result.is_ok() {
-            if let Err(err) = peripheral.device.disconnect().await {
+            if let Err(err) = peripheral.bearers.disconnect().await {
                 debug!("Ignoring error while cancelling connection: {err}");
             }
         }
@@ -261,11 +265,17 @@ async fn connect(
     let monitor_bus = backend_bus.clone();
     let mut monitor = link.monitor.lock().unwrap();
     *monitor = Some(Task(tokio::spawn(async move {
-        while let Some(event) = events.next().await {
-            let DeviceEvent::PropertyChanged(property) = event;
-            if matches!(property, bluer::DeviceProperty::Connected(false)) {
-                break;
+        let device_disconnected = async {
+            while let Some(event) = events.next().await {
+                let DeviceEvent::PropertyChanged(property) = event;
+                if matches!(property, bluer::DeviceProperty::Connected(false)) {
+                    break;
+                }
             }
+        };
+        tokio::select! {
+            _ = device_disconnected => {}
+            _ = le_events.disconnected() => {}
         }
         if let (Some(link), Some(inner)) = (weak_link.upgrade(), weak_inner.upgrade()) {
             on_disconnected(peripheral_handle, &link, &inner, &monitor_bus);
@@ -336,10 +346,13 @@ impl LinuxSession {
             ))))
         })?;
 
+        let bus = Bus::open()?;
+
         Ok(LinuxSession {
             inner: Arc::new(LinuxSessionInner {
                 backend_bus,
                 session,
+                bus,
                 adapter,
                 device_scanner_task: Mutex::new(None),
                 peripherals_by_mac: DashMap::new(),
@@ -366,6 +379,11 @@ impl LinuxSession {
                     address: bluer_addr,
                     peripheral_handle,
                     device,
+                    bearers: Bearers::new(
+                        self.inner.bus.clone(),
+                        self.inner.adapter.name(),
+                        bluer_addr,
+                    ),
                     inner: Arc::new(StdRwLock::new(LinuxPeripheralInner {
                         gatt_services: DashMap::new(),
                         gatt_characteristics: DashMap::new(),
@@ -624,10 +642,10 @@ impl BackendSession for LinuxSession {
         // Cancel anything in progress first, including a connection attempt that hasn't reached
         // BlueZ yet.
         peripheral.link.disconnects.send_modify(|count| *count += 1);
-        let result = peripheral.device.disconnect().await;
+        let result = peripheral.bearers.disconnect().await;
         if let Err(err) = result {
             // BlueZ returns an error if there wasn't a connection
-            if peripheral.device.is_connected().await.unwrap_or(false) {
+            if peripheral.bearers.is_connected().await {
                 return Err(err.into());
             }
             debug!("Ignoring error while disconnecting: {err}");
@@ -657,7 +675,7 @@ impl BackendSession for LinuxSession {
         match tokio::runtime::Handle::try_current() {
             Ok(runtime) => {
                 runtime.spawn(async move {
-                    if let Err(err) = peripheral.device.disconnect().await {
+                    if let Err(err) = peripheral.bearers.disconnect().await {
                         warn!("Failed to disconnect from dropped peripheral: {err}");
                     }
                 });
