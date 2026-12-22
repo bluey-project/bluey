@@ -109,6 +109,32 @@ _Note: Bluey also supports there being multiple instances of a service or charac
 have the same Uuid, differentiated by their underlying AT handle. Where possible Bluey will also
 preserve the on-device ordering of services and characteristics._
 
+## L2CAP channels
+
+| Feature | Windows | macOS / iOS | Linux | Android | Web |
+|---|:---:|:---:|:---:|:---:|:---:|
+| Open channels to a peripheral | ❌ | ✅<sup>1</sup> | ✅ | ✅ | ❌ |
+| Require encryption | ❌ | ❌<sup>2</sup> | ✅ | ✅ | ❌ |
+
+1. There can only be one channel at a time for each PSM of a peripheral.
+2. Core Bluetooth leaves this up to the peripheral.
+
+`Peripheral::open_l2cap_channel()` opens a connection-oriented channel, which is a
+stream of bytes in each direction with flow control. Use `Session::supports_l2cap()` to
+check for support at runtime. Windows and browsers don't have an API for this.
+
+```rust
+use futures::io::{AsyncReadExt, AsyncWriteExt};
+
+let mut channel = peripheral.open_l2cap_channel(psm, L2capSecurity::None).await?;
+channel.write_all(b"hello").await?;
+let mut reply = [0; 5];
+channel.read_exact(&mut reply).await?;
+channel.close().await?;
+```
+
+Packet boundaries aren't preserved, so separate messages need their own framing.
+
 ## Limitations
 
 The API currently only supports central mode (i.e. connecting to peripherals, not
@@ -118,8 +144,6 @@ It would be good to support peripheral mode in the future as a potential means t
 help test the library via fake peripherals.
 
 There's no API for pairing, which is left to the operating system.
-
-There's currently no support for L2CAP sockets.
 
 ## Android permissions
 
