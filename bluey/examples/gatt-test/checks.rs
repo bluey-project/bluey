@@ -580,9 +580,19 @@ async fn test_connection(report: &mut Report, session: &Session, peripheral: &Pe
 
 /// Chrome reports a disconnect before the system has finished disconnecting. On macOS
 /// that then ends a new connection, if there's already one.
-async fn before_reconnecting() {
+///
+/// BlueZ can forget a device that isn't paired, so it needs to be found again.
+async fn before_reconnecting(report: &mut Report, session: &Session) {
     if cfg!(target_arch = "wasm32") {
         sleep(Duration::from_secs(1)).await;
+    }
+    if cfg!(target_os = "linux") {
+        report.check_ok(
+            "scan again",
+            limit(session.start_scanning(Filter::new())).await,
+        );
+        sleep(Duration::from_secs(6)).await;
+        report.check_ok("stop scanning", limit(session.stop_scanning()).await);
     }
 }
 
@@ -591,7 +601,7 @@ async fn test_one(report: &mut Report, session: &Session, peripheral: &Periphera
     for round in 1..=2 {
         (report.log)(&format!("Connection {round}:"));
         test_connection(report, session, peripheral).await;
-        before_reconnecting().await;
+        before_reconnecting(report, session).await;
     }
 
     (report.log)("Connection attempts:");
@@ -605,7 +615,7 @@ async fn test_one(report: &mut Report, session: &Session, peripheral: &Periphera
         results.0 != Err(TIMED_OUT.to_string()) && results.1.is_ok(),
         results,
     );
-    before_reconnecting().await;
+    before_reconnecting(report, session).await;
     report.check_both(
         "overlapping connects",
         tokio::join!(limit(peripheral.connect()), limit(peripheral.connect())),

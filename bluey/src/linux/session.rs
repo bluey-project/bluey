@@ -59,6 +59,7 @@ fn map_gatt_error(err: bluer::Error, refused: GattError) -> Error {
         bluer::ErrorKind::NotPermitted => refused.into(),
         bluer::ErrorKind::NotAuthorized => GattError::InsufficientAuthorization.into(),
         bluer::ErrorKind::NotSupported => GattError::Unsupported.into(),
+        bluer::ErrorKind::ServicesUnresolved => Error::PeripheralUnreachable,
         _ if message.contains("not connected") => Error::PeripheralUnreachable,
         _ => err.into(),
     }
@@ -193,6 +194,85 @@ impl LinuxPeripheral {
             .map(|service| service.clone())
             .ok_or(Error::InvalidStateReference)
     }
+}
+
+fn connection_cancelled() -> Error {
+    Error::Other(anyhow!("Connection request was cancelled"))
+}
+
+/// Connects to a peripheral, unless there's a disconnect after `disconnects` was created.
+async fn connect(
+    peripheral: LinuxPeripheral, backend_bus: mpsc::UnboundedSender<BackendEvent>,
+    disconnects: watch::Receiver<u32>,
+) -> Result<()> {
+    let is_cancelled = || disconnects.has_changed().unwrap_or(true);
+    let link = &peripheral.link;
+    let peripheral_handle = peripheral.peripheral_handle;
+
+    // Later attempts wait for this one to finish, even if it was cancelled
+    let _guard = link.connecting.lock().await;
+    if is_cancelled() {
+        return Err(connection_cancelled());
+    }
+    if link.is_connected() {
+        return Ok(());
+    }
+
+    // Start listening first so that we can't miss a disconnect
+    let mut events = Box::pin(peripheral.device.events().await?);
+    if is_cancelled() {
+        return Err(connection_cancelled());
+    }
+    let result = {
+        let connect = peripheral.device.connect();
+        pin_mut!(connect);
+        loop {
+            tokio::select! {
+                result = &mut connect => match result {
+                    Err(err) if err.kind == bluer::ErrorKind::AlreadyConnected => break Ok(()),
+                    // BlueZ forgets unpaired devices soon after they disconnect, and as soon as
+                    // an attempt is cancelled. They need to be found by scanning again.
+                    Err(err) if err.kind == bluer::ErrorKind::NotFound => {
+                        break Err(Error::PeripheralUnreachable);
+                    }
+                    result => break result.map_err(Error::from),
+                },
+                // BlueZ never replies if it forgets the device while trying to connect
+                event = events.next() => if event.is_none() {
+                    break Err(Error::PeripheralUnreachable);
+                },
+            }
+        }
+    };
+    if is_cancelled() {
+        // BlueZ might have been asked to disconnect before it was asked to connect
+        if result.is_ok() {
+            if let Err(err) = peripheral.device.disconnect().await {
+                debug!("Ignoring error while cancelling connection: {err}");
+            }
+        }
+        return Err(connection_cancelled());
+    }
+    result?;
+
+    // This doesn't keep the peripheral alive, since that's what owns the task
+    let weak_link = Arc::downgrade(&peripheral.link);
+    let weak_inner = Arc::downgrade(&peripheral.inner);
+    let monitor_bus = backend_bus.clone();
+    let mut monitor = link.monitor.lock().unwrap();
+    *monitor = Some(Task(tokio::spawn(async move {
+        while let Some(event) = events.next().await {
+            let DeviceEvent::PropertyChanged(property) = event;
+            if matches!(property, bluer::DeviceProperty::Connected(false)) {
+                break;
+            }
+        }
+        if let (Some(link), Some(inner)) = (weak_link.upgrade(), weak_inner.upgrade()) {
+            on_disconnected(peripheral_handle, &link, &inner, &monitor_bus);
+        }
+    })));
+    let _ = backend_bus.send(BackendEvent::PeripheralConnected { peripheral_handle });
+    Ok(())
 }
 
 /// Updates our state after a disconnect, and cancels anything that was in progress.
@@ -527,51 +607,23 @@ impl BackendSession for LinuxSession {
 
     async fn peripheral_connect(&self, peripheral_handle: PeripheralHandle) -> Result<()> {
         let peripheral = self.linux_peripheral_from_handle(peripheral_handle)?;
-        let link = &peripheral.link;
-        let connect = async {
-            let _guard = link.connecting.lock().await;
-            if link.is_connected() {
-                return Ok(());
-            }
-
-            // Start listening first so that we can't miss a disconnect
-            let events = peripheral.device.events().await?;
-            match peripheral.device.connect().await {
-                Err(err) if err.kind != bluer::ErrorKind::AlreadyConnected => {
-                    return Err(err.into());
-                }
-                _ => {}
-            }
-
-            // This doesn't keep the peripheral alive, since that's what owns the task
-            let weak_link = Arc::downgrade(&peripheral.link);
-            let weak_inner = Arc::downgrade(&peripheral.inner);
-            let backend_bus = self.backend_bus.clone();
-            let mut monitor = link.monitor.lock().unwrap();
-            *monitor = Some(Task(tokio::spawn(async move {
-                pin_mut!(events);
-                while let Some(event) = events.next().await {
-                    let DeviceEvent::PropertyChanged(property) = event;
-                    if matches!(property, bluer::DeviceProperty::Connected(false)) {
-                        break;
-                    }
-                }
-                if let (Some(link), Some(inner)) = (weak_link.upgrade(), weak_inner.upgrade()) {
-                    on_disconnected(peripheral_handle, &link, &inner, &backend_bus);
-                }
-            })));
-            let _ = self
-                .backend_bus
-                .send(BackendEvent::PeripheralConnected { peripheral_handle });
-            Ok(())
-        };
-        link.until_disconnected(connect)
-            .await
-            .unwrap_or_else(|| Err(Error::Other(anyhow!("Connection request was cancelled"))))
+        let mut disconnects = peripheral.link.disconnects.subscribe();
+        // This is a separate task so that it can clean up after being cancelled
+        let attempt = tokio::spawn(connect(
+            peripheral,
+            self.backend_bus.clone(),
+            disconnects.clone(),
+        ));
+        tokio::select! {
+            result = attempt => result.map_err(|err| Error::Other(anyhow!(err)))?,
+            _ = disconnects.changed() => Err(connection_cancelled()),
+        }
     }
     async fn peripheral_disconnect(&self, peripheral_handle: PeripheralHandle) -> Result<()> {
         let peripheral = self.linux_peripheral_from_handle(peripheral_handle)?;
-        // This also cancels a pending connection attempt
+        // Cancel anything in progress first, including a connection attempt that hasn't reached
+        // BlueZ yet.
+        peripheral.link.disconnects.send_modify(|count| *count += 1);
         let result = peripheral.device.disconnect().await;
         if let Err(err) = result {
             // BlueZ returns an error if there wasn't a connection
