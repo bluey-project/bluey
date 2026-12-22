@@ -1242,11 +1242,11 @@ impl BluetoothDispatchState {
             }
             CBManagerState::Unsupported => {
                 log::debug!("CoreBluetooth: Bluetooth is unsupported on this device");
-                return Err(Error::Unavailable(State::Unsupported));
+                return Err(Error::Unavailable(State::Unsupported(None)));
             }
             CBManagerState::Unknown | _ => {
                 log::trace!("CoreBluetooth: Bluetooth manager in unknown state");
-                return Err(Error::Unavailable(State::Unknown));
+                return Err(Error::Unavailable(State::Unknown(None)));
             }
         }
 

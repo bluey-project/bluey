@@ -30,8 +30,8 @@ use crate::corebluetooth::uuid_ext::UuidExt;
 use crate::uuid::BluetoothUuid;
 
 use objc2_core_bluetooth::{
-    CBCentralManager, CBCentralManagerDelegate, CBCharacteristic, CBManagerState, CBPeripheral,
-    CBPeripheralDelegate, CBService, CBUUID,
+    CBCentralManager, CBCentralManagerDelegate, CBCharacteristic, CBManager, CBManagerAuthorization,
+    CBManagerState, CBPeripheral, CBPeripheralDelegate, CBService, CBUUID,
 };
 use objc2_foundation::{
     MainThreadMarker, NSArray, NSData, NSDictionary, NSNumber, NSObject, NSObjectProtocol, NSString,
@@ -97,10 +97,15 @@ impl CoreBluetoothSession {
 
         // Initialize and attach the dispatch-specific state
         //
-        // Safety:
-        // This is a SERIAL queue and this is the first time we're attaching this state
-        let attached =
-            unsafe { DispatchSpecific::<BluetoothDispatchState>::attach(&queue, state_init) };
+        // This runs on the queue itself so that CoreBluetooth can't call the delegate, which
+        // expects the state to be attached, between creating the central manager and attaching.
+        let mut attached = false;
+        queue.exec_sync(|| {
+            // Safety:
+            // This is a SERIAL queue and this is the first time we're attaching this state
+            attached =
+                unsafe { DispatchSpecific::<BluetoothDispatchState>::attach(&queue, state_init) };
+        });
         if !attached {
             panic!("Failed to attach BluetoothDispatchState to queue, which should never happen for a newly created queue");
         }
@@ -111,6 +116,18 @@ impl CoreBluetoothSession {
             bridge_request_tx,
         }
     }
+}
+
+/// CoreBluetooth has a single authorization covering scanning and connecting.
+///
+/// The system prompts for it when the central manager is created, so an undetermined
+/// authorization isn't reported as missing.
+fn bluetooth_not_denied() -> bool {
+    let authorization = unsafe { CBManager::authorization_class() };
+    !matches!(
+        authorization,
+        CBManagerAuthorization::Denied | CBManagerAuthorization::Restricted
+    )
 }
 
 #[async_trait]
@@ -128,29 +145,36 @@ impl BackendSession for CoreBluetoothSession {
     }
 
     fn has_scan_permission(&self) -> bool {
-        true
+        bluetooth_not_denied()
+    }
+
+    fn has_connect_permission(&self) -> bool {
+        bluetooth_not_denied()
     }
 
     async fn start_scanning(&self, filter: &Filter) -> Result<()> {
         let filter = filter.clone();
 
-        // Wait for the central manager to be in PoweredOn state
+        // Wait for the central manager to settle. If it settles in a state other than PoweredOn
+        // then handle_start_scanning() will return a corresponding error.
         let mut state_rx = self.state_rx.clone();
         let timeout = tokio::time::timeout(
             Duration::from_secs(10),
-            state_rx.wait_for(|state| *state == CBManagerState::PoweredOn),
+            state_rx.wait_for(|state| {
+                !matches!(*state, CBManagerState::Unknown | CBManagerState::Resetting)
+            }),
         );
 
         match timeout.await {
             Ok(Ok(_)) => {
-                log::debug!("Central manager is powered on, starting scan...");
+                log::debug!("Central manager is initialized, starting scan...");
             }
             Ok(Err(_)) => {
                 return Err(Error::Other(anyhow::anyhow!("State watcher was dropped")));
             }
             Err(_) => {
                 return Err(Error::Other(anyhow::anyhow!(
-                    "Timeout waiting for Bluetooth to power on"
+                    "Timeout waiting for Bluetooth to initialize"
                 )));
             }
         }
