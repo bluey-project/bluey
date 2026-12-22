@@ -9,6 +9,9 @@ use futures::io::{AsyncRead, AsyncWrite};
 
 use crate::peripheral::Peripheral;
 
+#[cfg(any(target_os = "macos", target_os = "ios", target_os = "android", test))]
+pub(crate) mod buffered;
+
 /// The security needed for an L2CAP channel
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum L2capSecurity {

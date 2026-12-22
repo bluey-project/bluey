@@ -23,18 +23,19 @@ use crate::corebluetooth::dispatch_specific::{DispatchExt, DispatchSpecific};
 use crate::corebluetooth::handles::{
     characteristic_handle_for, descriptor_handle_for, service_handle_for,
 };
+use crate::corebluetooth::l2cap::{L2capState, OpenRequest};
 use crate::corebluetooth::pending::PendingRequests;
 use crate::corebluetooth::uuid_ext::UuidExt;
 use crate::uuid::BluetoothUuid;
 
 use objc2_core_bluetooth::{
     CBATTError, CBATTErrorDomain, CBCentralManager, CBCentralManagerDelegate, CBCharacteristic,
-    CBError, CBErrorDomain, CBManagerState, CBPeripheral, CBPeripheralDelegate, CBPeripheralState,
-    CBService, CBUUID,
+    CBError, CBErrorDomain, CBL2CAPChannel, CBManagerState, CBPeripheral, CBPeripheralDelegate,
+    CBPeripheralState, CBService, CBUUID,
 };
 use objc2_foundation::{
     MainThreadMarker, NSArray, NSData, NSDictionary, NSError, NSNumber, NSObject, NSObjectProtocol,
-    NSString,
+    NSStream, NSStreamDelegate, NSStreamEvent, NSString,
 };
 
 use crate::characteristic::WriteType;
@@ -1169,6 +1170,35 @@ define_class!(
                 }
             });
         }
+
+        #[unsafe(method(peripheral:didOpenL2CAPChannel:error:))]
+        fn peripheral_did_open_l2cap_channel(
+            &self, peripheral: &CBPeripheral, channel: Option<&CBL2CAPChannel>,
+            error: Option<&objc2_foundation::NSError>,
+        ) {
+            let identifier = unsafe { peripheral.identifier().UUIDString().to_string() };
+            let result = match (channel, error) {
+                (_, Some(err)) => Err(to_bluey_error("Failed to open L2CAP channel", err)),
+                (Some(channel), None) => Ok(channel.retain()),
+                (None, None) => Err(Error::Other(anyhow::anyhow!(
+                    "Failed to open L2CAP channel"
+                ))),
+            };
+            DispatchSpecific::<BluetoothDispatchState>::with_mut(|dispatch_state| {
+                dispatch_state
+                    .l2cap
+                    .on_open(peripheral, identifier, self, result);
+            });
+        }
+    }
+
+    unsafe impl NSStreamDelegate for CoreBluetoothDelegates {
+        #[unsafe(method(stream:handleEvent:))]
+        fn stream_handle_event(&self, stream: &NSStream, event: NSStreamEvent) {
+            DispatchSpecific::<BluetoothDispatchState>::with_mut(|dispatch_state| {
+                dispatch_state.l2cap.on_stream_event(stream, event);
+            });
+        }
     }
 
     unsafe impl NSObjectProtocol for CoreBluetoothDelegates {}
@@ -1198,6 +1228,7 @@ pub struct BluetoothDispatchState {
     characteristics_by_handle: HashMap<CharacteristicHandle, Retained<CBCharacteristic>>, // For characteristic read/write
     descriptors_by_handle: HashMap<DescriptorHandle, Retained<objc2_core_bluetooth::CBDescriptor>>, // For descriptor read/write
     peripherals_by_identifier: HashMap<String, PeripheralHandle>,
+    pub(super) l2cap: L2capState,
 }
 
 impl BluetoothDispatchState {
@@ -1228,6 +1259,7 @@ impl BluetoothDispatchState {
             characteristics_by_handle: HashMap::new(),
             descriptors_by_handle: HashMap::new(),
             peripherals_by_identifier: HashMap::new(),
+            l2cap: L2capState::default(),
         }
     }
 
@@ -1256,6 +1288,7 @@ impl BluetoothDispatchState {
             .fail_peripheral(identifier, error);
         self.pending_descriptor_write_requests
             .fail_peripheral(identifier, error);
+        self.l2cap.on_disconnected(identifier);
     }
 
     fn central_manager(&self) -> &Retained<CBCentralManager> {
@@ -1365,6 +1398,29 @@ impl BluetoothDispatchState {
             let _ = response_tx.send(Err(Error::InvalidStateReference));
             Ok(())
         }
+    }
+
+    pub fn retry_open_l2cap_channel(&self, identifier: &str) {
+        let handle = self.peripherals_by_identifier.get(identifier);
+        if let Some(peripheral) = handle.and_then(|h| self.peripherals_by_handle.get(h)) {
+            self.l2cap.retry(peripheral, identifier);
+        }
+    }
+
+    pub fn handle_open_l2cap_channel(
+        &mut self, peripheral_handle: PeripheralHandle, request: OpenRequest,
+    ) -> Result<()> {
+        let peripheral = self
+            .peripherals_by_handle
+            .get(&peripheral_handle)
+            .ok_or(Error::InvalidStateReference)?;
+        if unsafe { peripheral.state() } != CBPeripheralState::Connected {
+            return Err(Error::PeripheralUnreachable);
+        }
+        let identifier = unsafe { peripheral.identifier().UUIDString().to_string() };
+        unsafe { peripheral.setDelegate(Some(ProtocolObject::from_ref(&*self.delegate))) };
+        self.l2cap.request_open(peripheral, identifier, request);
+        Ok(())
     }
 
     pub fn handle_connect(

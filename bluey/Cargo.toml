@@ -58,6 +58,12 @@ uuid = { workspace = true }
 block2 = "0.6.1"
 dispatch2 = { version = "0.3.0", default-features = false, features = ["std", "objc2"] }
 objc2 = { version = "0.6.1", features = ["relax-sign-encoding"] }
+objc2-core-foundation = { version = "0.3.1", default-features = false, features = [
+    "std",
+    "CFStream",
+    "dispatch2",
+    "objc2",
+] }
 objc2-foundation = { version = "0.3.1", default-features = false, features = [
     "std",
     "block2",
@@ -75,6 +81,7 @@ objc2-foundation = { version = "0.3.1", default-features = false, features = [
     "NSPathUtilities",
     "NSProcessInfo",
     "NSRunLoop",
+    "NSStream",
     "NSString",
     "NSThread",
     "NSValue",

@@ -26,7 +26,9 @@ use crate::corebluetooth::dispatch::{
     BluetoothDispatchState, CoreBluetoothDelegates, InternalEvent,
 };
 use crate::corebluetooth::dispatch_specific::{DispatchExt, DispatchSpecific};
+use crate::corebluetooth::l2cap::OpenRequest;
 use crate::corebluetooth::uuid_ext::UuidExt;
+use crate::l2cap::{BackendL2capStream, L2capSecurity};
 use crate::uuid::BluetoothUuid;
 
 use objc2_core_bluetooth::{
@@ -38,7 +40,6 @@ use objc2_foundation::{
 };
 
 use crate::characteristic::WriteType;
-use crate::l2cap::{BackendL2capStream, L2capSecurity};
 use crate::session::{BackendSession, Filter};
 use crate::{
     Address, AddressType, BackendEvent, BackendPeripheralProperty, CacheMode, CharacteristicHandle,
@@ -146,7 +147,7 @@ impl BackendSession for CoreBluetoothSession {
     }
 
     fn supports_l2cap(&self) -> bool {
-        false
+        true
     }
 
     fn has_scan_permission(&self) -> bool {
@@ -266,9 +267,30 @@ impl BackendSession for CoreBluetoothSession {
     }
 
     async fn peripheral_open_l2cap_channel(
-        &self, _peripheral_handle: PeripheralHandle, _psm: u16, _security: L2capSecurity,
+        &self, peripheral_handle: PeripheralHandle, psm: u16, security: L2capSecurity,
     ) -> Result<Box<dyn BackendL2capStream>> {
-        Err(Error::Unsupported)
+        // Only the peripheral can require encryption
+        if security != L2capSecurity::None {
+            return Err(Error::Unsupported);
+        }
+        let (response_tx, response_rx) = oneshot::channel();
+        let request = OpenRequest {
+            psm,
+            queue: self.queue.clone(),
+            response_tx,
+        };
+        self.queue
+            .safe_exec_async(move || -> Result<()> {
+                DispatchSpecific::<BluetoothDispatchState>::with_mut(|state| {
+                    state.handle_open_l2cap_channel(peripheral_handle, request)
+                })
+            })
+            .await?;
+
+        let stream = response_rx
+            .await
+            .map_err(|_| Error::Other(anyhow::anyhow!("L2CAP request was cancelled")))??;
+        Ok(Box::new(stream))
     }
 
     async fn peripheral_discover_gatt_services(
