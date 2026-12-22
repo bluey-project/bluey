@@ -1258,7 +1258,21 @@ impl State {
                     });
             }
         }
-        egui::CentralPanel::default().show(ui, |ui| {
+
+        // Keep content clear of the status bar, camera housing and home indicator. The panel's
+        // background still covers the whole window.
+        let mut frame = egui::Frame::central_panel(ui.style());
+        if self.is_mobile {
+            let insets = ui.input(|i| i.safe_area_insets()).0;
+            frame.inner_margin = frame.inner_margin
+                + egui::Margin {
+                    left: insets.left.ceil() as i8,
+                    right: insets.right.ceil() as i8,
+                    top: insets.top.ceil() as i8,
+                    bottom: insets.bottom.ceil() as i8,
+                };
+        }
+        egui::CentralPanel::default().frame(frame).show(ui, |ui| {
             egui::ScrollArea::vertical()
                 .auto_shrink(false)
                 .show(ui, |ui| {

@@ -54,6 +54,24 @@ android-activity = { version = "0.6.1", features = ["game-activity"] }
 jni = "0.22.5"
 ndk-context = "0.1.1"
 
+[target.'cfg(target_os = "ios")'.dependencies]
+objc2 = "0.6.1"
+objc2-foundation = { version = "0.3.1", default-features = false, features = [
+    "std",
+    "NSEnumerator",
+    "NSObject",
+    "NSSet",
+] }
+objc2-ui-kit = { version = "0.3.1", default-features = false, features = [
+    "std",
+    "UIApplication",
+    "UIResponder",
+    "UIScene",
+    "UIView",
+    "UIWindow",
+    "UIWindowScene",
+] }
+
 [patch.crates-io]
 #winit = { git = "https://github.com/rib/winit", branch = "android-activity" }
 #winit = { path="../../../winit" }

@@ -16,6 +16,23 @@ Run this from the `bluey-ui` directory.
 cargo run --features=desktop
 ```
 
+# Running on an iOS simulator
+
+This needs Xcode with an iOS simulator runtime. Run these commands from
+`bluey-ui`, passing the name or UDID of a device listed by
+`xcrun simctl list devices available`.
+
+```bash
+rustup target add aarch64-apple-ios-sim
+ios/run-simulator.sh "iPhone 17"
+```
+
+The script builds an app bundle, boots the simulator, and launches the app with
+its log output in the terminal. Run `open -a Simulator` to see the display.
+
+The simulator doesn't support Bluetooth, so this is only useful for checking the
+UI. Scanning needs a physical device.
+
 # Building on Android
 
 Run these commands from `bluey-ui`. The ARM64 build was tested with JDK 21,

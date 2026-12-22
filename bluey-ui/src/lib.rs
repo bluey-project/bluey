@@ -4,7 +4,7 @@
 #![allow(dead_code)]
 
 use egui::ViewportId;
-use egui_wgpu::{RendererOptions, WgpuConfiguration, WgpuSetup};
+use egui_wgpu::{RendererOptions, WgpuConfiguration, WgpuSetup, WgpuSetupCreateNew};
 use std::num::NonZeroU32;
 use std::sync::Arc;
 use tracing::{error, trace};
@@ -22,6 +22,8 @@ use android_activity::AndroidApp;
 #[cfg(feature = "android-test")]
 mod android_test;
 mod ble;
+#[cfg(target_os = "ios")]
+mod ios;
 mod tokio_runtime;
 mod ui;
 
@@ -48,13 +50,19 @@ fn create_window(
         .with_decorations(true)
         .with_resizable(true)
         .with_transparent(false)
-        .with_title("Bluey-UI")
-        .with_inner_size(winit::dpi::PhysicalSize {
-            width: INITIAL_WIDTH,
-            height: INITIAL_HEIGHT,
-        });
+        .with_title("Bluey-UI");
+
+    // On iOS the window should cover the screen, which is the default without an explicit size
+    #[cfg(not(target_os = "ios"))]
+    let window_attributes = window_attributes.with_inner_size(winit::dpi::PhysicalSize {
+        width: INITIAL_WIDTH,
+        height: INITIAL_HEIGHT,
+    });
 
     let window = Arc::new(event_loop.create_window(window_attributes).unwrap());
+
+    #[cfg(target_os = "ios")]
+    ios::attach_window_to_scene(&window);
 
     if let Err(err) =
         pollster::block_on(painter.set_window(egui::ViewportId::ROOT, Some(window.clone())))
@@ -100,10 +108,21 @@ fn _main(event_loop: winit::event_loop::EventLoop<ui::Event>, config: ble::BleSe
             .ok();
     });
 
+    // Some devices (e.g. the iOS simulator) don't support all of the limits that egui requests by
+    // default, which would make device creation fail.
+    let mut wgpu_setup = WgpuSetupCreateNew::from_display_handle(event_loop.owned_display_handle());
+    let default_descriptor = wgpu_setup.device_descriptor.clone();
+    wgpu_setup.device_descriptor = Arc::new(move |adapter| {
+        let mut descriptor = default_descriptor(adapter);
+        descriptor.required_limits =
+            descriptor.required_limits.or_worse_values_from(&adapter.limits());
+        descriptor
+    });
+
     let mut painter = pollster::block_on(Painter::new(
         ctx.clone(),
         WgpuConfiguration {
-            wgpu_setup: WgpuSetup::from_display_handle(event_loop.owned_display_handle()),
+            wgpu_setup: WgpuSetup::CreateNew(wgpu_setup),
             ..Default::default()
         },
         false, // don't require transparent backbuffer
@@ -114,7 +133,9 @@ fn _main(event_loop: winit::event_loop::EventLoop<ui::Event>, config: ble::BleSe
 
     let mut ui_state = ui::State::default();
 
-    if cfg!(target_os = "android") || std::env::var("BLUEY_UI_MOBILE").is_ok() {
+    if cfg!(any(target_os = "android", target_os = "ios"))
+        || std::env::var("BLUEY_UI_MOBILE").is_ok()
+    {
         ui_state.is_mobile = true;
     }
 
@@ -135,6 +156,8 @@ fn _main(event_loop: winit::event_loop::EventLoop<ui::Event>, config: ble::BleSe
                     window = create_window(event_loop, ctx.clone(), &mut painter);
                 }
                 (Some(ref mut w), Resumed) => {
+                    #[cfg(target_os = "ios")]
+                    ios::attach_window_to_scene(&w.window);
                     pollster::block_on(
                         painter.set_window(egui::ViewportId::ROOT, Some(w.window.clone())),
                     )
@@ -143,6 +166,11 @@ fn _main(event_loop: winit::event_loop::EventLoop<ui::Event>, config: ble::BleSe
                     });
                     w.window.request_redraw();
                 }
+                // On iOS this only means the app is inactive (e.g. behind the Bluetooth permission
+                // alert) and the window and its surface remain valid.
+                #[cfg(target_os = "ios")]
+                (_, Suspended) => {}
+                #[cfg(not(target_os = "ios"))]
                 (_, Suspended) => {
                     window = None;
                     pollster::block_on(painter.set_window(egui::ViewportId::ROOT, None))
@@ -314,6 +342,9 @@ fn main() {
         std::env::set_var("RUST_LOG", DEFAULT_ENV_FILTER);
     }
     tracing_subscriber::fmt::init();
+
+    #[cfg(target_os = "ios")]
+    ios::register_scene_delegate();
 
     let event_loop = EventLoop::with_user_event().build().unwrap();
     let config = ble::BleServiceConfig::new();
