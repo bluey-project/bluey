@@ -43,6 +43,7 @@ Run a test individually with its name before the double dash.
 cargo test -p android-test-app scan_and_stop -- --ignored --nocapture
 cargo test -p android-test-app bumble_gatt -- --ignored --nocapture
 cargo test -p android-test-app bumble_companion -- --ignored --nocapture
+cargo test -p android-test-app activity_restarts -- --ignored --nocapture
 cargo test -p android-test-app bumble_scan_without_location -- --ignored --nocapture
 cargo test -p android-test-app permissions_connect_denied -- --ignored --nocapture
 cargo test -p android-test-app permissions_revoked -- --ignored --nocapture
@@ -57,6 +58,9 @@ cargo test -p android-test-app permissions_revoked -- --ignored --nocapture
   stdin requests a peer-initiated disconnect. The test checks that Bluey
   reports no error, restarts the peripheral at the same address, reconnects
   and reads the battery again.
+- `activity_restarts` changes the system theme while the app is open, then has
+  Android destroy the activity in the background and reopens it. It checks that
+  scanning still works each time.
 - `bumble_companion` accepts only the Android connection prompt. It declines
   the Android device picker, checks for a single cancellation, then reopens
   it and chooses `Bluey HRM`. The test connects, reads 87% battery and checks

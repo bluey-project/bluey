@@ -2,7 +2,11 @@
 mod support;
 
 use anyhow::Result;
-use support::{App, Permissions, bumble::with_heart_rate, run};
+use support::{
+    App, Permissions,
+    bumble::with_heart_rate,
+    run,
+};
 
 #[tokio::test]
 #[ignore = "requires Android SDK, NDK and an x86_64 emulator"]
@@ -19,6 +23,36 @@ async fn scan_and_stop() -> Result<()> {
         app.event("stopped").await?;
         app.control("scan").await?;
         app.screenshot("stopped").await
+    })
+    .await
+}
+
+async fn check_scanning(app: &mut App, count: usize) -> Result<()> {
+    app.tap("scan").await?;
+    app.occurrences("started", count).await?;
+    app.tap("stop").await?;
+    app.occurrences("stopped", count).await?;
+    app.control("scan").await?;
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires Android SDK, NDK and an emulator"]
+async fn activity_restarts() -> Result<()> {
+    run("activity_restarts", Permissions::All, async |app| {
+        app.first_tap("scan").await?;
+        app.event("started").await?;
+        app.tap("stop").await?;
+        app.event("stopped").await?;
+
+        app.enable_dark_mode().await?;
+        check_scanning(app, 2).await?;
+        app.screenshot("dark-mode").await?;
+
+        app.reopen_destroyed_activity().await?;
+        // This is a new process, with its own events
+        check_scanning(app, 1).await?;
+        app.screenshot("reopened").await
     })
     .await
 }

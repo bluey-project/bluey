@@ -384,6 +384,43 @@ impl App {
         Ok(())
     }
 
+    /// Changes the configuration while the app is running
+    pub async fn enable_dark_mode(&self) -> Result<()> {
+        self.device
+            .adb(&["shell", "cmd", "uimode", "night", "yes"])
+            .await?;
+        // Leave time for the activity to be restarted, if it's going to be
+        sleep(Duration::from_secs(3)).await;
+        let pid = self.device.adb(&["shell", "pidof", PACKAGE]).await?;
+        ensure!(pid == self.pid, "The app was restarted");
+        Ok(())
+    }
+
+    /// Has Android destroy the activity in the background, then returns to it
+    pub async fn reopen_destroyed_activity(&mut self) -> Result<()> {
+        let setting = [
+            "shell",
+            "settings",
+            "put",
+            "global",
+            "always_finish_activities",
+        ];
+        self.device.adb(&[&setting[..], &["1"]].concat()).await?;
+        self.device
+            .adb(&["shell", "input", "keyevent", "KEYCODE_HOME"])
+            .await?;
+        sleep(Duration::from_secs(3)).await;
+        self.device.adb(&[&setting[..], &["0"]].concat()).await?;
+        let activity = format!("{PACKAGE}/.MainActivity");
+        self.device
+            .adb(&["shell", "am", "start", "-W", "-n", &activity])
+            .await?;
+        self.pid = self.device.adb(&["shell", "pidof", PACKAGE]).await?;
+        timeout(Duration::from_secs(12), self.device.wait_for_input())
+            .await
+            .context("The reopened activity doesn't accept input")?
+    }
+
     pub async fn grant_scan_in_background(&self) -> Result<()> {
         self.device
             .adb(&["shell", "input", "keyevent", "KEYCODE_HOME"])

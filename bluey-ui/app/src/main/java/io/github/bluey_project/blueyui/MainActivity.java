@@ -3,6 +3,7 @@ package io.github.bluey_project.blueyui;
 import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.os.Bundle;
+import android.os.Process;
 import android.view.View;
 import android.view.WindowManager;
 
@@ -57,6 +58,14 @@ public class MainActivity extends GameActivity {
         // super.setImeEditorInfoFields(InputType.TYPE_CLASS_TEXT,
         //     IME_ACTION_NONE, IME_FLAG_NO_FULLSCREEN );
         super.onCreate(savedInstanceState);
+    }
+
+    // Winit 0.30 neither exits its event loop when the activity is destroyed, which
+    // GameActivity would wait for, nor supports creating another one in the same
+    // process. Exit so that the activity can be started again in a new process.
+    @Override
+    protected void onDestroy() {
+        Process.killProcess(Process.myPid());
     }
 
     @Override
