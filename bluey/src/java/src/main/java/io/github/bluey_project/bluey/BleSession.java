@@ -40,7 +40,9 @@ import io.github.jni_rs.jbindgen.RustSkip;
 
 import java.lang.ref.WeakReference;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
+import java.util.Map;
 import java.util.UUID;
 import java.util.WeakHashMap;
 import java.util.concurrent.atomic.AtomicReference;
@@ -70,7 +72,8 @@ public class BleSession /*implements Closeable*/ {
     private static volatile BleSession scannerSession = null;
     BluetoothLeScanner scanner = null;
 
-    private WeakHashMap<BluetoothDevice, Long> deviceHandles = new WeakHashMap<BluetoothDevice, Long>();
+    private final Map<BluetoothDevice, Long> deviceHandles =
+            Collections.synchronizedMap(new WeakHashMap<BluetoothDevice, Long>());
 
     public BleSession(Activity activity, int companionChooserRequestCode) {
         this.activity = new WeakReference<>(activity);
@@ -160,6 +163,10 @@ public class BleSession /*implements Closeable*/ {
 
     public BleDevice getDeviceForAddress(String address, long nativeHandle) {
         BluetoothDevice device = this.adapter.getRemoteDevice(address);
+        // Replace the key as well, since an equal device from a previous connection
+        // could be garbage collected.
+        deviceHandles.remove(device);
+        deviceHandles.put(device, nativeHandle);
         return new BleDevice(device, nativeHandle);
     }
 
@@ -471,6 +478,9 @@ public class BleSession /*implements Closeable*/ {
     public void connectDeviceGatt(BleDevice device, long deviceHandle, boolean autoconnect) {
         BleSession session = this;
 
+        // Left over from a failed connection
+        closeDeviceGatt(device);
+
         device.connectedGatt = device.device.connectGatt(this.activity.get(),
                 autoconnect,
                 new BluetoothGattCallback() {
@@ -568,8 +578,10 @@ public class BleSession /*implements Closeable*/ {
 
     @SuppressLint("MissingPermission")
     public void closeDeviceGatt(BleDevice device) {
-        device.connectedGatt.close();
-        device.connectedGatt = null;
+        if (device.connectedGatt != null) {
+            device.connectedGatt.close();
+            device.connectedGatt = null;
+        }
     }
 
     @SuppressLint("MissingPermission")
@@ -632,10 +644,13 @@ public class BleSession /*implements Closeable*/ {
         if (cccd != null) {
             Log.d("BleSession", "found cccd to configure notification");
             boolean status0 = device.connectedGatt.setCharacteristicNotification(characteristic, true);
-            boolean status1 = cccd.setValue(BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE);
+            boolean notify = (characteristic.getProperties() & BluetoothGattCharacteristic.PROPERTY_NOTIFY) != 0;
+            boolean status1 = cccd.setValue(notify
+                    ? BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE
+                    : BluetoothGattDescriptor.ENABLE_INDICATION_VALUE);
             boolean status2 = device.connectedGatt.writeDescriptor(cccd);
             Log.d("BleSession", "status0 " + status0 + ", status1 = " + status1 + ", status2 = " + status2);
-            return status0 && status1;
+            return status0 && status1 && status2;
         } else {
             return false;
         }

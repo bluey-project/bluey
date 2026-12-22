@@ -1754,24 +1754,6 @@ impl Session {
                         log::error!("Error handling connection failure notification: {err:?}");
                     }
                 }
-                BackendEvent::GattCharacteristicWriteNotify {
-                    peripheral_handle,
-                    service_handle,
-                    characteristic_handle,
-                } => todo!(),
-                BackendEvent::GattDescriptorWriteNotify {
-                    peripheral_handle,
-                    service_handle,
-                    characteristic_handle,
-                    descriptor_handle,
-                } => todo!(),
-                BackendEvent::GattDescriptorNotify {
-                    peripheral_handle,
-                    service_handle,
-                    characteristic_handle,
-                    descriptor_handle,
-                    value,
-                } => todo!(),
             }
         }
 

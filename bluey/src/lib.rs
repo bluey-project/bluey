@@ -335,11 +335,6 @@ pub(crate) enum BackendEvent {
         service_handle: ServiceHandle,
         error: Option<GattError>,
     },
-    GattCharacteristicWriteNotify {
-        peripheral_handle: PeripheralHandle,
-        service_handle: ServiceHandle,
-        characteristic_handle: CharacteristicHandle,
-    },
     GattCharacteristicNotify {
         peripheral_handle: PeripheralHandle,
         service_handle: ServiceHandle,
@@ -358,19 +353,6 @@ pub(crate) enum BackendEvent {
         service_handle: ServiceHandle,
         characteristic_handle: CharacteristicHandle,
         error: Option<GattError>,
-    },
-    GattDescriptorWriteNotify {
-        peripheral_handle: PeripheralHandle,
-        service_handle: ServiceHandle,
-        characteristic_handle: CharacteristicHandle,
-        descriptor_handle: DescriptorHandle,
-    },
-    GattDescriptorNotify {
-        peripheral_handle: PeripheralHandle,
-        service_handle: ServiceHandle,
-        characteristic_handle: CharacteristicHandle,
-        descriptor_handle: DescriptorHandle,
-        value: Vec<u8>,
     },
     Flush(u32),
 }

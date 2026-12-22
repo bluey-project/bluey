@@ -64,6 +64,14 @@ impl<T> JniResultExt<T> for jni::errors::Result<T> {
     }
 }
 
+/// Android doesn't provide a value for a read that failed
+fn optional_bytes(env: &mut Env, value: JByteArray) -> Result<Vec<u8>> {
+    if value.is_null() {
+        return Ok(vec![]);
+    }
+    env.convert_byte_array(value).catch(env)
+}
+
 fn optional_string(value: JString) -> Option<String> {
     (!value.is_null()).then(|| value.to_string())
 }
@@ -219,12 +227,8 @@ enum IOCmd {
         rssi: i16,
         status: AndroidGattStatus,
     },
-    // Note: we sent a result after starting to discover services so we
-    // can report any error with starting the request - we don't wait
-    // until all the services are discovered (there will be a separate
-    // event delivered for that)
     RequestDiscoverServices {
-        //result_tx: tokio::sync::oneshot::Sender<Result<()>>,
+        result_tx: tokio::sync::oneshot::Sender<Result<()>>,
     },
     FinishDiscoverServices {
         status: AndroidGattStatus,
@@ -246,7 +250,7 @@ enum IOCmd {
         characteristic_handle: CharacteristicHandle,
         value: Vec<u8>,
         write_type: crate::characteristic::WriteType,
-        //result_tx: tokio::sync::oneshot::Sender<Result<()>>,
+        result_tx: tokio::sync::oneshot::Sender<Result<()>>,
     },
     FinishWriteCharacteristic {
         characteristic_handle: CharacteristicHandle,
@@ -255,11 +259,11 @@ enum IOCmd {
 
     RequestSubscribeCharacteristic {
         characteristic_handle: CharacteristicHandle,
-        //result_tx: tokio::sync::oneshot::Sender<Result<()>>,
+        result_tx: tokio::sync::oneshot::Sender<Result<()>>,
     },
     RequestUnsubscribeCharacteristic {
         characteristic_handle: CharacteristicHandle,
-        //result_tx: tokio::sync::oneshot::Sender<Result<()>>,
+        result_tx: tokio::sync::oneshot::Sender<Result<()>>,
     },
     CharacteristicNotify {
         service_handle: ServiceHandle,
@@ -284,12 +288,49 @@ enum IOCmd {
         characteristic_handle: CharacteristicHandle,
         descriptor_handle: DescriptorHandle,
         value: Vec<u8>,
-        //result_tx: tokio::sync::oneshot::Sender<Result<()>>,
+        result_tx: tokio::sync::oneshot::Sender<Result<()>>,
     },
     FinishWriteDescriptor {
         descriptor_handle: DescriptorHandle,
         status: AndroidGattStatus,
     },
+}
+
+impl IOCmd {
+    /// Reports that a request couldn't be started
+    fn fail(self, err: Error) {
+        match self {
+            IOCmd::ReadRSSI { result_tx } => {
+                let _ = result_tx.send(Err(err));
+            }
+            IOCmd::RequestReadCharacteristic { result_tx, .. }
+            | IOCmd::RequestReadDescriptor { result_tx, .. } => {
+                let _ = result_tx.send(Err(err));
+            }
+            IOCmd::RequestDiscoverServices { result_tx }
+            | IOCmd::RequestWriteCharacteristic { result_tx, .. }
+            | IOCmd::RequestSubscribeCharacteristic { result_tx, .. }
+            | IOCmd::RequestUnsubscribeCharacteristic { result_tx, .. }
+            | IOCmd::RequestWriteDescriptor { result_tx, .. } => {
+                let _ = result_tx.send(Err(err));
+            }
+            _ => {}
+        }
+    }
+}
+
+fn gatt_result(status: AndroidGattStatus) -> Result<()> {
+    match Option::<GattError>::from(status) {
+        None => Ok(()),
+        Some(error) => Err(Error::from(error)),
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LinkState {
+    Disconnected,
+    Connecting,
+    Connected,
 }
 
 #[derive(Debug)]
@@ -301,7 +342,7 @@ struct AndroidPeripheralState {
 
     // A pending connect also needs cancelling, but once Android reports a
     // disconnect we can close the GATT client without waiting for another one.
-    needs_disconnect: bool,
+    link: LinkState,
 
     // NB: we don't index services by uuid since it's possible for a device to
     // instantiate a service multiple times - each with the same uuid - but
@@ -329,6 +370,10 @@ struct AndroidPeripheralState {
     // the authorative ownership of these is under
     // AndroidPeripheralIOTask
     io_bus_tx: Option<mpsc::UnboundedSender<IOCmd>>,
+
+    // Unlike `io_bus_tx` this isn't cleared when the IO task is cancelled, since
+    // the task still needs to be told when the peripheral has disconnected.
+    callback_tx: Option<mpsc::UnboundedSender<IOCmd>>,
 
     // Note: since the cancellation completes asynchronously and their may
     // soon be nothing holding a reference to the session (e.g. if all
@@ -562,7 +607,7 @@ impl BleSessionNativeInterface for BleSessionAPI {
             |env| {
                 let status = map_gatt_status(status, true);
                 let characteristic_handle = CharacteristicHandle(characteristic_instance_id as u32);
-                let value = env.convert_byte_array(value).catch(env)?;
+                let value = optional_bytes(env, value)?;
                 Ok(IOCmd::FinishReadCharacteristic {
                     characteristic_handle,
                     status,
@@ -627,7 +672,7 @@ impl BleSessionNativeInterface for BleSessionAPI {
             |env| {
                 let status = map_gatt_status(status, true);
                 let descriptor_handle = DescriptorHandle(descriptor_id as u32);
-                let value = env.convert_byte_array(value).catch(env)?;
+                let value = optional_bytes(env, value)?;
                 Ok(IOCmd::FinishReadDescriptor {
                     descriptor_handle,
                     status,
@@ -849,13 +894,14 @@ impl AndroidSession {
                             address,
                             //peripheral_handle,
                             ble_device: None,
-                            needs_disconnect: false,
+                            link: LinkState::Disconnected,
 
                             gatt_services: DashMap::new(),
                             gatt_characteristics: DashMap::new(),
                             gatt_descriptors: DashMap::new(),
 
                             io_bus_tx: None,
+                            callback_tx: None,
                             io_task_cancellation: None,
                         }),
                         io: tokio::sync::Mutex::new(AndroidPeripheralIOTask {
@@ -927,7 +973,11 @@ impl AndroidSession {
                 {
                     let android_peripheral = session.android_peripheral_from_handle(peripheral_handle)?;
                     let mut guard = android_peripheral.state.write().unwrap();
-                    guard.needs_disconnect = connected;
+                    guard.link = if connected {
+                        LinkState::Connected
+                    } else {
+                        LinkState::Disconnected
+                    };
                 }
 
                 match state.pending {
@@ -992,7 +1042,7 @@ impl AndroidSession {
             },
             IOCmd::FinishDiscoverServices { status } => {
                 if matches!(state.pending, Some(IOCmd::RequestDiscoverServices { .. })) {
-                    let finished = std::mem::take(&mut state.pending).unwrap();
+                    let Some(IOCmd::RequestDiscoverServices { result_tx }) = state.pending.take() else { unreachable!() };
 
                     if matches!(status, AndroidGattStatus::Success) {
 
@@ -1015,9 +1065,11 @@ impl AndroidSession {
                         }
                     }
                     let error = Option::<GattError>::from(status);
+                    let result = error.clone().map_or(Ok(()), |error| Err(Error::from(error)));
                     let _ = session
                         .backend_bus
                         .send(BackendEvent::GattServicesComplete { peripheral_handle, error });
+                    let _ = result_tx.send(result);
 
                     Ok(())
                 } else {
@@ -1045,8 +1097,8 @@ impl AndroidSession {
                             },
                             _ => {
                                 let gatt_error = Option::<GattError>::from(status).unwrap();
-                                //let _ = result_tx.send(Err(Error::from(gatt_error)));
-                                Err(Error::from(gatt_error))
+                                let _ = result_tx.send(Err(Error::from(gatt_error)));
+                                Ok(())
                             }
                         }
 
@@ -1066,31 +1118,10 @@ impl AndroidSession {
             }
             IOCmd::FinishWriteCharacteristic { characteristic_handle, status } => {
                 if matches!(state.pending, Some(IOCmd::RequestWriteCharacteristic { .. })) {
-                    let finished = std::mem::take(&mut state.pending).unwrap();
+                    let Some(IOCmd::RequestWriteCharacteristic { result_tx, .. }) = state.pending.take() else { unreachable!() };
 
-                    // Bit annoying to have to repeat this pattern match for the sake of being able to take state.pending
-                    // without upsetting the borrow checker.
-                    if let IOCmd::RequestWriteCharacteristic { service_handle, characteristic_handle, .. } = finished {
-
-                        match status {
-                            AndroidGattStatus::Success => {
-                                let _ = session
-                                    .backend_bus
-                                    .send(BackendEvent::GattCharacteristicWriteNotify { peripheral_handle, service_handle, characteristic_handle } );
-
-                                //let _ = result_tx.send(Ok(value));
-                                Ok(())
-                            },
-                            _ => {
-                                let gatt_error = Option::<GattError>::from(status).unwrap();
-                                //let _ = result_tx.send(Err(Error::from(gatt_error)));
-                                Err(Error::from(gatt_error))
-                            }
-                        }
-
-                    } else {
-                        unreachable!()
-                    }
+                    let _ = result_tx.send(gatt_result(status));
+                    Ok(())
                 } else {
                     Err(Error::Other(anyhow!("Spurious characteristic write notification")))
                 }
@@ -1105,10 +1136,6 @@ impl AndroidSession {
 
                         match status {
                             AndroidGattStatus::Success => {
-                                let _ = session
-                                    .backend_bus
-                                    .send(BackendEvent::GattDescriptorNotify { peripheral_handle, service_handle, characteristic_handle, descriptor_handle, value: value.clone() } );
-
                                 let _ = result_tx.send(Ok(value));
                             },
                             _ => {
@@ -1131,38 +1158,18 @@ impl AndroidSession {
                 // that request too, so the next queued operation can run.
                 if matches!(state.pending, Some(IOCmd::RequestSubscribeCharacteristic { .. } |
                                                 IOCmd::RequestUnsubscribeCharacteristic { .. })) {
-                    state.pending = None;
-                    return match Option::<GattError>::from(status) {
-                        None => Ok(()),
-                        Some(error) => Err(Error::from(error)),
-                    };
+                    if let Some(IOCmd::RequestSubscribeCharacteristic { result_tx, .. } |
+                                IOCmd::RequestUnsubscribeCharacteristic { result_tx, .. }) = state.pending.take() {
+                        let _ = result_tx.send(gatt_result(status));
+                    }
+                    return Ok(());
                 }
 
                 if matches!(state.pending, Some(IOCmd::RequestWriteDescriptor { .. })) {
-                    let finished = std::mem::take(&mut state.pending).unwrap();
+                    let Some(IOCmd::RequestWriteDescriptor { result_tx, .. }) = state.pending.take() else { unreachable!() };
 
-                    // Bit annoying to have to repeat this pattern match for the sake of being able to take state.pending
-                    // without upsetting the borrow checker.
-                    if let IOCmd::RequestWriteDescriptor { service_handle, characteristic_handle, .. } = finished {
-
-                        match status {
-                            AndroidGattStatus::Success => {
-                                let _ = session
-                                    .backend_bus
-                                    .send(BackendEvent::GattDescriptorWriteNotify { peripheral_handle, service_handle, characteristic_handle, descriptor_handle } );
-
-                                //let _ = result_tx.send(Ok(value));
-                                Ok(())
-                            },
-                            _ => {
-                                let gatt_error = Option::<GattError>::from(status).unwrap();
-                                //let _ = result_tx.send(Err(Error::from(gatt_error)));
-                                Err(Error::from(gatt_error))
-                            }
-                        }
-                    } else {
-                        unreachable!()
-                    }
+                    let _ = result_tx.send(gatt_result(status));
+                    Ok(())
                 } else {
                     Err(Error::Other(anyhow!("Spurious descriptor write notification")))
                 }
@@ -1188,26 +1195,36 @@ impl AndroidSession {
         })
     }
 
+    /// Returns whether a callback is expected to complete the request.
     fn handle_io_request_with_env(
-        jenv: &mut Env, state: &mut IOProcessorState, session: &AndroidSession, request: IOCmd,
+        jenv: &mut Env, session: &AndroidSession, request: &IOCmd,
         peripheral_handle: PeripheralHandle, ble_device: &Global<BleDevice<'static>>,
-    ) -> Result<()> {
-        match request {
-            IOCmd::ConnectionStatusNotify { .. } |
-            IOCmd::BondingStateNotify { .. } |
-            IOCmd::FinishReadRSSI { .. } |
-            IOCmd::FinishDiscoverServices { .. } |
-            IOCmd::FinishReadCharacteristic { .. } |
-            IOCmd::FinishWriteCharacteristic { .. } |
-            IOCmd::CharacteristicNotify { .. } |
-            IOCmd::FinishReadDescriptor { .. } |
-            IOCmd::FinishWriteDescriptor { .. }
-            => {
+    ) -> Result<bool> {
+        match *request {
+            IOCmd::ConnectionStatusNotify { .. }
+            | IOCmd::BondingStateNotify { .. }
+            | IOCmd::FinishReadRSSI { .. }
+            | IOCmd::FinishDiscoverServices { .. }
+            | IOCmd::FinishReadCharacteristic { .. }
+            | IOCmd::FinishWriteCharacteristic { .. }
+            | IOCmd::CharacteristicNotify { .. }
+            | IOCmd::FinishReadDescriptor { .. }
+            | IOCmd::FinishWriteDescriptor { .. } => {
                 // These notifications are expected to be handled immediately,  not queued.
                 unreachable!();
             }
 
-            IOCmd::RequestConnect { /*result_tx*/ } => {
+            IOCmd::RequestConnect {} => {
+                let link = session
+                    .android_peripheral_from_handle(peripheral_handle)?
+                    .state
+                    .read()
+                    .unwrap()
+                    .link;
+                if link != LinkState::Disconnected {
+                    debug!("IO Task: already connected");
+                    return Ok(false);
+                }
 
                 // XXX: theoretically we could differentiate between a first connect and a reconnect
                 // where we could re-use the existing BluetoothGatt from a previous connection but
@@ -1226,16 +1243,24 @@ impl AndroidSession {
                 // with newer versions) we may need to fallback to manually retrying to connect via
                 // autoconnect=false for uncached devices.
 
-                let try_result = || -> Result<()> { // try {
+                let try_result = || -> Result<()> {
+                    // try {
                     trace!("IO Task: requesting device connect...");
-                    session.jsession
-                        .connect_device_gatt(jenv, ble_device, jlong::from(peripheral_handle.0), true)
+                    session
+                        .jsession
+                        .connect_device_gatt(
+                            jenv,
+                            ble_device,
+                            jlong::from(peripheral_handle.0),
+                            true,
+                        )
                         .catch(jenv)?;
 
                     {
-                        let android_peripheral = session.android_peripheral_from_handle(peripheral_handle)?;
+                        let android_peripheral =
+                            session.android_peripheral_from_handle(peripheral_handle)?;
                         let mut guard = android_peripheral.state.write().unwrap();
-                        guard.needs_disconnect = true;
+                        guard.link = LinkState::Connecting;
                     }
                     trace!("IO Task: peripheral now associated with BluetoothGatt instance");
 
@@ -1245,12 +1270,17 @@ impl AndroidSession {
                     let error = if matches!(err, Error::PeripheralAccessDenied) {
                         GattError::PermissionDenied(AndroidPermission::BluetoothConnect)
                     } else {
-                        GattError::GeneralFailure("Failed to initiate connection request".to_string())
+                        GattError::GeneralFailure(
+                            "Failed to initiate connection request".to_string(),
+                        )
                     };
-                    let _ = session.backend_bus.send(BackendEvent::PeripheralConnectionFailed {
-                        peripheral_handle, error: Some(error)
-                    });
-                    return Ok(());
+                    let _ = session
+                        .backend_bus
+                        .send(BackendEvent::PeripheralConnectionFailed {
+                            peripheral_handle,
+                            error: Some(error),
+                        });
+                    return Ok(false);
                 }
 
                 // Considering that we might not have previously enabled scanning and
@@ -1258,7 +1288,8 @@ impl AndroidSession {
                 // on a saved Address so this might be the first point where we learn
                 // the device's name...
                 trace!("IO Task: querying device name...");
-                let name = session.jsession
+                let name = session
+                    .jsession
                     .get_device_name(jenv, ble_device)
                     .catch(jenv)
                     .map(optional_string);
@@ -1272,142 +1303,187 @@ impl AndroidSession {
                         });
                 }
 
-                state.pending = Some(request);
-
-                Ok(())
-            },
+                Ok(true)
+            }
 
             IOCmd::ReadRSSI { .. } => {
-                if !session.jsession.read_device_rssi(jenv, ble_device).catch(jenv)?
+                if !session
+                    .jsession
+                    .read_device_rssi(jenv, ble_device)
+                    .catch(jenv)?
                 {
                     return Err(Error::Other(anyhow!("Failed to initiate RSSI read")));
                 }
 
-                // Note: the saved request includes a oneshot which we will
-                // use to signal the completion of this request...
-                state.pending = Some(request);
-
-                Ok(())
-            },
-
-            IOCmd::RequestDiscoverServices { } => {
-                if !session.jsession.discover_device_services(jenv, ble_device).catch(jenv)?
-                {
-                    return Err(Error::Other(anyhow!("Failed to initiate services discovery")));
-                }
-
-                state.pending = Some(request);
-
-                Ok(())
+                Ok(true)
             }
 
-            IOCmd::RequestReadCharacteristic { characteristic_handle, .. } => {
-                let android_peripheral = session.android_peripheral_from_handle(peripheral_handle)?;
-                let jcharacteristic = session.gatt_characteristic_from_handle(jenv, &android_peripheral, characteristic_handle)?;
+            IOCmd::RequestDiscoverServices { .. } => {
+                if !session
+                    .jsession
+                    .discover_device_services(jenv, ble_device)
+                    .catch(jenv)?
+                {
+                    return Err(Error::Other(anyhow!(
+                        "Failed to initiate services discovery"
+                    )));
+                }
 
-                if !session.jsession
+                Ok(true)
+            }
+
+            IOCmd::RequestReadCharacteristic {
+                characteristic_handle,
+                ..
+            } => {
+                let android_peripheral =
+                    session.android_peripheral_from_handle(peripheral_handle)?;
+                let jcharacteristic = session.gatt_characteristic_from_handle(
+                    jenv,
+                    &android_peripheral,
+                    characteristic_handle,
+                )?;
+
+                if !session
+                    .jsession
                     .request_read_characteristic(jenv, ble_device, &jcharacteristic)
                     .catch(jenv)?
                 {
-                    return Err(Error::Other(anyhow!("Failed to initiate characteristic read")));
+                    return Err(Error::Other(anyhow!(
+                        "Failed to initiate characteristic read"
+                    )));
                 }
 
-                // Note: the saved request includes a oneshot which we will
-                // use to signal the completion of this request...
-                state.pending = Some(request);
+                Ok(true)
+            }
 
-                Ok(())
-            },
+            IOCmd::RequestWriteCharacteristic {
+                characteristic_handle,
+                ref value,
+                write_type,
+                ..
+            } => {
+                let android_peripheral =
+                    session.android_peripheral_from_handle(peripheral_handle)?;
+                let jcharacteristic = session.gatt_characteristic_from_handle(
+                    jenv,
+                    &android_peripheral,
+                    characteristic_handle,
+                )?;
 
-            IOCmd::RequestWriteCharacteristic { service_handle, characteristic_handle, value, write_type } => {
-                let android_peripheral = session.android_peripheral_from_handle(peripheral_handle)?;
-                let jcharacteristic = session.gatt_characteristic_from_handle(jenv, &android_peripheral, characteristic_handle)?;
-
-                let value_bytes = jenv.byte_array_from_slice(&value)?;
-                if !session.jsession
+                let value_bytes = jenv.byte_array_from_slice(value)?;
+                if !session
+                    .jsession
                     .request_write_characteristic(
-                        jenv, ble_device, &jcharacteristic, &value_bytes, android_write_type(write_type),
+                        jenv,
+                        ble_device,
+                        &jcharacteristic,
+                        &value_bytes,
+                        android_write_type(write_type),
                     )
                     .catch(jenv)?
                 {
-                    return Err(Error::Other(anyhow!("Failed to initiate characteristic write")));
+                    return Err(Error::Other(anyhow!(
+                        "Failed to initiate characteristic write"
+                    )));
                 }
 
-                // For the sake of tracking the pending request, we don't want / need to keep
-                // a copy of the value/data which was moved above, so we reconstuct the request
-                // without the data...
-                state.pending = Some(IOCmd::RequestWriteCharacteristic { service_handle, characteristic_handle, value: vec![], write_type });
+                Ok(true)
+            }
 
-                Ok(())
-            },
-
-            IOCmd::RequestSubscribeCharacteristic { characteristic_handle } => {
-                let android_peripheral = session.android_peripheral_from_handle(peripheral_handle)?;
-                let jcharacteristic = session.gatt_characteristic_from_handle(jenv, &android_peripheral, characteristic_handle)?;
-                if !session.jsession
+            IOCmd::RequestSubscribeCharacteristic {
+                characteristic_handle,
+                ..
+            } => {
+                let android_peripheral =
+                    session.android_peripheral_from_handle(peripheral_handle)?;
+                let jcharacteristic = session.gatt_characteristic_from_handle(
+                    jenv,
+                    &android_peripheral,
+                    characteristic_handle,
+                )?;
+                if !session
+                    .jsession
                     .request_subscribe_characteristic(jenv, ble_device, &jcharacteristic)
                     .catch(jenv)?
                 {
-                    return Err(Error::Other(anyhow!("Failed to initiate subscription to characteristic")));
+                    return Err(Error::Other(anyhow!(
+                        "Failed to initiate subscription to characteristic"
+                    )));
                 }
 
-                state.pending = Some(request);
+                Ok(true)
+            }
 
-                Ok(())
-            },
-
-            IOCmd::RequestUnsubscribeCharacteristic { characteristic_handle } => {
-                let android_peripheral = session.android_peripheral_from_handle(peripheral_handle)?;
-                let jcharacteristic = session.gatt_characteristic_from_handle(jenv, &android_peripheral, characteristic_handle)?;
-                if !session.jsession
+            IOCmd::RequestUnsubscribeCharacteristic {
+                characteristic_handle,
+                ..
+            } => {
+                let android_peripheral =
+                    session.android_peripheral_from_handle(peripheral_handle)?;
+                let jcharacteristic = session.gatt_characteristic_from_handle(
+                    jenv,
+                    &android_peripheral,
+                    characteristic_handle,
+                )?;
+                if !session
+                    .jsession
                     .request_unsubscribe_characteristic(jenv, ble_device, &jcharacteristic)
                     .catch(jenv)?
                 {
-
-                    return Err(Error::Other(anyhow!("Failed to initiate unsubscribe from characteristic")));
+                    return Err(Error::Other(anyhow!(
+                        "Failed to initiate unsubscribe from characteristic"
+                    )));
                 }
 
-                state.pending = Some(request);
+                Ok(true)
+            }
 
-                Ok(())
-            },
+            IOCmd::RequestReadDescriptor {
+                descriptor_handle, ..
+            } => {
+                let android_peripheral =
+                    session.android_peripheral_from_handle(peripheral_handle)?;
+                let jdescriptor = session.gatt_descriptor_from_handle(
+                    jenv,
+                    &android_peripheral,
+                    descriptor_handle,
+                )?;
 
-            IOCmd::RequestReadDescriptor { service_handle, characteristic_handle, descriptor_handle, .. } => {
-                let android_peripheral = session.android_peripheral_from_handle(peripheral_handle)?;
-                let jdescriptor = session.gatt_descriptor_from_handle(jenv, &android_peripheral, descriptor_handle)?;
-
-                if !session.jsession
+                if !session
+                    .jsession
                     .request_read_descriptor(jenv, ble_device, &jdescriptor)
                     .catch(jenv)?
                 {
                     return Err(Error::Other(anyhow!("Failed to initiate descriptor read")));
                 }
 
-                // Note: the saved request includes a oneshot which we will
-                // use to signal the completion of this request...
-                state.pending = Some(request);
+                Ok(true)
+            }
 
-                Ok(())
-            },
+            IOCmd::RequestWriteDescriptor {
+                descriptor_handle,
+                ref value,
+                ..
+            } => {
+                let android_peripheral =
+                    session.android_peripheral_from_handle(peripheral_handle)?;
+                let jdescriptor = session.gatt_descriptor_from_handle(
+                    jenv,
+                    &android_peripheral,
+                    descriptor_handle,
+                )?;
 
-            IOCmd::RequestWriteDescriptor { service_handle, characteristic_handle, descriptor_handle, value } => {
-                let android_peripheral = session.android_peripheral_from_handle(peripheral_handle)?;
-                let jdescriptor = session.gatt_descriptor_from_handle(jenv, &android_peripheral, descriptor_handle)?;
-
-                let value_bytes = jenv.byte_array_from_slice(&value)?;
-                if !session.jsession
+                let value_bytes = jenv.byte_array_from_slice(value)?;
+                if !session
+                    .jsession
                     .request_write_descriptor(jenv, ble_device, &jdescriptor, &value_bytes)
                     .catch(jenv)?
                 {
                     return Err(Error::Other(anyhow!("Failed to initiate descriptor write")));
                 }
 
-                // For the sake of tracking the pending request, we don't want / need to keep
-                // a copy of the value/data which was moved above, so we reconstuct the request
-                // without the data...
-                state.pending = Some(IOCmd::RequestWriteDescriptor { service_handle, characteristic_handle, descriptor_handle, value: vec![] });
-
-                Ok(())
+                Ok(true)
             }
         }
     }
@@ -1418,16 +1494,23 @@ impl AndroidSession {
     ) -> Result<()> {
         trace!("Handling peripheral IO request = {request:?}");
 
-        session.jvm.attach_current_thread(|env| {
-            Self::handle_io_request_with_env(
-                env,
-                state,
-                session,
-                request,
-                peripheral_handle,
-                ble_device,
-            )
-        })
+        let result = session.jvm.attach_current_thread(|env| {
+            Self::handle_io_request_with_env(env, session, &request, peripheral_handle, ble_device)
+        });
+        match result {
+            Ok(true) => {
+                state.pending = Some(request);
+                Ok(())
+            }
+            Ok(false) => Ok(()),
+            // Dropping the request is enough for the caller to notice the lost permission
+            Err(Error::PeripheralAccessDenied) => Err(Error::PeripheralAccessDenied),
+            Err(err) => {
+                error!("IO Task: Failed to execute IO request: {err}");
+                request.fail(err);
+                Ok(())
+            }
+        }
     }
 
     async fn run_peripheral_io_task_command_loop<'a>(
@@ -1613,9 +1696,9 @@ impl AndroidSession {
         };
 
         let android_peripheral = session.android_peripheral_from_handle(peripheral_handle)?;
-        let needs_disconnect = android_peripheral.state.read().unwrap().needs_disconnect;
+        let link = android_peripheral.state.read().unwrap().link;
 
-        if needs_disconnect && session.has_connect_permission() {
+        if link != LinkState::Disconnected && session.has_connect_permission() {
             // Note: we call BluetoothGatt.disconnect() even if the device is not connected,
             // to potentially cancel any pending connection request, or in case the device has
             // connected and we just haven't recieved the notification yet.
@@ -1627,45 +1710,49 @@ impl AndroidSession {
                     .catch(env)
             })?;
 
-            // Wait for the disconnect notification...
-            // XXX: In case Android doesn't send a notification if we are already disconnected
-            // we have a timeout
-            let timeout = tokio::time::sleep(Duration::from_secs(15));
-            tokio::pin!(timeout);
+            if link == LinkState::Connecting {
+                // Android doesn't notify us after cancelling a pending connection
+                session.notify_disconnect(peripheral_handle, None);
+            } else {
+                // Wait for the disconnect notification, with a timeout in case the
+                // peripheral has already disconnected
+                let timeout = tokio::time::sleep(Duration::from_secs(15));
+                tokio::pin!(timeout);
 
-            loop {
-                trace!("Waiting for disconnect notification before closing device");
+                loop {
+                    trace!("Waiting for disconnect notification before closing device");
 
-                tokio::select! {
-                    Some(request) = cmd_stream.next() => {
-                        match request {
-                            IOCmd::ConnectionStatusNotify { connected, status } => {
-                                if !connected {
-                                    session.notify_disconnect(peripheral_handle, disconnect_error(status));
-                                    break;
-                                } else {
-                                    // If we are asked to cancel a pending connection I suppose it's possible we might get
-                                    // a connect notification if we connect just before the request to disconnect and
-                                    // we should still expect a future disconnect notification (so we don't clear
-                                    // state.pending here)
-                                    warn!("Spurious connect notification after requesting disconnect");
+                    tokio::select! {
+                        Some(request) = cmd_stream.next() => {
+                            match request {
+                                IOCmd::ConnectionStatusNotify { connected, status } => {
+                                    if !connected {
+                                        session.notify_disconnect(peripheral_handle, disconnect_error(status));
+                                        break;
+                                    } else {
+                                        // If we are asked to cancel a pending connection I suppose it's possible we might get
+                                        // a connect notification if we connect just before the request to disconnect and
+                                        // we should still expect a future disconnect notification (so we don't clear
+                                        // state.pending here)
+                                        warn!("Spurious connect notification after requesting disconnect");
+                                    }
+                                }
+                                _ => {
+                                    warn!("Ignoring IO while waiting for disconnect");
                                 }
                             }
-                            _ => {
-                                warn!("Ignoring IO while waiting for disconnect");
-                            }
                         }
-                    }
-                    () = &mut timeout => {
-                        warn!("Timeout waiting for peripheral disconnect");
-                        session.notify_disconnect(peripheral_handle, None);
-                        break;
-                    }
-                    else => {
-                        //debug!("Peripheral IO task stream ended");
-                        error!("IO Task: couldn't wait for disconnect (IO channel closed)");
-                        session.notify_disconnect(peripheral_handle, None);
-                        break;
+                        () = &mut timeout => {
+                            warn!("Timeout waiting for peripheral disconnect");
+                            session.notify_disconnect(peripheral_handle, None);
+                            break;
+                        }
+                        else => {
+                            //debug!("Peripheral IO task stream ended");
+                            error!("IO Task: couldn't wait for disconnect (IO channel closed)");
+                            session.notify_disconnect(peripheral_handle, None);
+                            break;
+                        }
                     }
                 }
             }
@@ -1678,7 +1765,7 @@ impl AndroidSession {
                 .catch(env)
         })?;
 
-        android_peripheral.state.write().unwrap().needs_disconnect = false;
+        android_peripheral.state.write().unwrap().link = LinkState::Disconnected;
         debug!("IO Task: peripheral has closed BluetoothGatt instance");
 
         Ok(())
@@ -1859,6 +1946,7 @@ impl AndroidSession {
                     android_peripheral_guard.ble_device =
                         Some(jenv.new_global_ref(&global_device_ref)?);
                     android_peripheral_guard.io_bus_tx = Some(io_bus_tx.clone());
+                    android_peripheral_guard.callback_tx = Some(io_bus_tx.clone());
                     android_peripheral_guard.io_task_cancellation = Some(io_cancellation_tx);
 
                     debug!("associated BluetoothDevice with peripheral and spawning IO task");
@@ -1868,6 +1956,9 @@ impl AndroidSession {
 
                 Ok((io_bus_tx, io_bus_rx, global_device_ref, io_cancellation_rx))
             })?;
+
+        // Lets us wait for this task to exit before starting another one
+        io_guard.io_bus_tx = Some(io_bus_tx.clone());
 
         let thread_id = std::thread::current().id();
         trace!("About to spawn new IO task from thread id = {thread_id:?}");
@@ -1928,16 +2019,16 @@ impl AndroidSession {
         })
     }
 
-    // A rejected JNI call can drop the pending read before its completion
-    // callback. Recheck the grant before reporting a channel error.
+    // The IO task drops any outstanding requests if permission is revoked or the
+    // peripheral disconnects.
     async fn gatt_response<T>(
         &self, oneshot_rx: tokio::sync::oneshot::Receiver<Result<T>>,
     ) -> Result<T> {
         match oneshot_rx.await {
             Ok(result) => result,
-            Err(err) => {
+            Err(_) => {
                 self.require_connect()?;
-                Err(err.into())
+                Err(Error::PeripheralUnreachable)
             }
         }
     }
@@ -1967,6 +2058,18 @@ impl AndroidSession {
             // disconnected.
             Err(Error::InvalidStateReference)
         }
+    }
+
+    /// The channel for callbacks, which stays available while disconnecting
+    fn get_callback_bus(
+        &self, peripheral_handle: PeripheralHandle,
+    ) -> Result<mpsc::UnboundedSender<IOCmd>> {
+        let android_peripheral = self.android_peripheral_from_handle(peripheral_handle)?;
+        let state_guard = android_peripheral.state.read().unwrap();
+        state_guard
+            .callback_tx
+            .clone()
+            .ok_or(Error::InvalidStateReference)
     }
 
     fn get_ble_device(
@@ -2293,7 +2396,7 @@ fn notify_io_callback_from_jni<F>(
     // Report I/O errors here so they don't escape into Android's callback thread.
     if let Some(session) = AndroidSession::from_handle(session_handle) {
         let peripheral_handle = PeripheralHandle(device_handle as u32);
-        let io_bus_tx = match session.get_peripheral_io_task_bus(peripheral_handle) {
+        let io_bus_tx = match session.get_callback_bus(peripheral_handle) {
             Ok(io_bus_tx) => io_bus_tx,
             Err(err) => {
                 error!(
@@ -2512,10 +2615,10 @@ impl BackendSession for AndroidSession {
         let io_bus_tx = self.gatt_request_bus(peripheral_handle)?;
 
         //let (oneshot_tx, oneshot_rx) = tokio::sync::oneshot::channel();
-        io_bus_tx.send(IOCmd::RequestDiscoverServices {})?;
+        let (result_tx, result_rx) = tokio::sync::oneshot::channel();
+        io_bus_tx.send(IOCmd::RequestDiscoverServices { result_tx })?;
 
-        //oneshot_rx.await?
-        Ok(())
+        self.gatt_response(result_rx).await
     }
 
     async fn gatt_service_discover_includes(
@@ -2665,16 +2768,16 @@ impl BackendSession for AndroidSession {
         let io_bus_tx = self.gatt_request_bus(peripheral_handle)?;
 
         //let (oneshot_tx, oneshot_rx) = tokio::sync::oneshot::channel();
+        let (result_tx, result_rx) = tokio::sync::oneshot::channel();
         io_bus_tx.send(IOCmd::RequestWriteCharacteristic {
             service_handle,
             characteristic_handle,
             value: data.into(),
             write_type,
+            result_tx,
         })?;
 
-        //let status = oneshot_rx.await?;
-        //status
-        Ok(())
+        self.gatt_response(result_rx).await
     }
 
     async fn gatt_characteristic_subscribe(
@@ -2682,10 +2785,13 @@ impl BackendSession for AndroidSession {
         characteristic_handle: CharacteristicHandle,
     ) -> Result<()> {
         let io_bus_tx = self.gatt_request_bus(peripheral_handle)?;
+        let (result_tx, result_rx) = tokio::sync::oneshot::channel();
         io_bus_tx.send(IOCmd::RequestSubscribeCharacteristic {
             characteristic_handle,
+            result_tx,
         })?;
-        Ok(())
+
+        self.gatt_response(result_rx).await
     }
 
     async fn gatt_characteristic_unsubscribe(
@@ -2693,10 +2799,13 @@ impl BackendSession for AndroidSession {
         characteristic_handle: CharacteristicHandle,
     ) -> Result<()> {
         let io_bus_tx = self.gatt_request_bus(peripheral_handle)?;
+        let (result_tx, result_rx) = tokio::sync::oneshot::channel();
         io_bus_tx.send(IOCmd::RequestUnsubscribeCharacteristic {
             characteristic_handle,
+            result_tx,
         })?;
-        Ok(())
+
+        self.gatt_response(result_rx).await
     }
 
     async fn gatt_characteristic_discover_descriptors(
@@ -2798,15 +2907,16 @@ impl BackendSession for AndroidSession {
         let io_bus_tx = self.gatt_request_bus(peripheral_handle)?;
 
         //let (oneshot_tx, oneshot_rx) = tokio::sync::oneshot::channel();
+        let (result_tx, result_rx) = tokio::sync::oneshot::channel();
         io_bus_tx.send(IOCmd::RequestWriteDescriptor {
             service_handle,
             characteristic_handle,
             descriptor_handle,
             value: data.into(),
+            result_tx,
         })?;
 
-        //oneshot_rx.await?
-        Ok(())
+        self.gatt_response(result_rx).await
     }
 
     fn flush(&self, id: u32) -> Result<()> {
