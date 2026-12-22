@@ -9,7 +9,7 @@ use android_emulator::proto::{ImageFormat, Touch, TouchEvent, image_format::ImgF
 use android_emulator::{EmulatorClient, EmulatorConfig};
 use anyhow::{Context, Result, ensure};
 use tokio::process::Command;
-use tokio::time::{sleep, timeout};
+use tokio::time::{Instant, sleep, timeout};
 
 const PACKAGE: &str = "io.github.bluey_project.blueyui";
 
@@ -21,10 +21,16 @@ async fn build_apk(sdk: &Path, out: &Path) -> Result<PathBuf> {
     let ndk = env::var_os("ANDROID_NDK_HOME")
         .map(PathBuf::from)
         .unwrap_or_else(|| sdk.join("ndk/29.0.14206865"));
+    // The emulator can only run images for the host's architecture at a usable speed
+    let abi = if cfg!(target_arch = "aarch64") {
+        "arm64-v8a"
+    } else {
+        "x86_64"
+    };
     let status = Command::new(env!("CARGO"))
         .current_dir(&ui)
         .env("ANDROID_NDK_HOME", ndk)
-        .args(["ndk", "-t", "x86_64", "--platform", "31", "-o"])
+        .args(["ndk", "-t", abi, "--platform", "31", "-o"])
         .arg(out.join("jniLibs"))
         .args(["build", "--lib", "--locked", "--features", "android-test"])
         .status()
@@ -86,6 +92,17 @@ impl Device {
         self.adb(&["shell", "input", "keyevent", "KEYCODE_WAKEUP"])
             .await?;
         self.adb(&["shell", "wm", "dismiss-keyguard"]).await?;
+        self.wait_for_configuration().await?;
+        // Android otherwise covers the first full screen app with a hint
+        self.adb(&[
+            "shell",
+            "settings",
+            "put",
+            "secure",
+            "immersive_mode_confirmations",
+            "confirmed",
+        ])
+        .await?;
         let apk = apk.to_str().context("invalid APK path")?;
         match permissions {
             Permissions::All => {
@@ -122,6 +139,32 @@ impl Device {
             }
         }
         self.start_activity().await
+    }
+
+    /// Android applies its theme shortly after booting, which restarts any
+    /// activity that's already running.
+    async fn wait_for_configuration(&self) -> Result<()> {
+        let mut changes = None;
+        let mut stable_since = Instant::now();
+        while stable_since.elapsed() < Duration::from_secs(6) {
+            let log = self
+                .adb(&[
+                    "logcat",
+                    "-d",
+                    "-b",
+                    "events",
+                    "-s",
+                    "configuration_changed",
+                ])
+                .await?;
+            let latest = Some(log.lines().count());
+            if latest != changes {
+                changes = latest;
+                stable_since = Instant::now();
+            }
+            sleep(Duration::from_millis(500)).await;
+        }
+        Ok(())
     }
 
     async fn start_activity(&self) -> Result<String> {
@@ -405,7 +448,7 @@ impl App {
     pub async fn first_tap(&mut self, name: &str) -> Result<()> {
         let pos = self.control(name).await?;
         self.touch(name, pos).await?;
-        let sent = tokio::time::Instant::now();
+        let sent = Instant::now();
         let retry = self
             .wait_for("initial touch", |s| {
                 if s.events.contains(&"touch") || s.controls.get(name) != Some(&pos) {

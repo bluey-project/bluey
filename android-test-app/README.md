@@ -8,11 +8,16 @@ export ANDROID_TEST_AVD=test
 cargo test -p android-test-app -- --ignored --nocapture
 ```
 
-The tests use an existing x86_64 AVD named `test` by default.
+The tests use an existing AVD named `test` by default.
 Use `"$ANDROID_HOME/emulator/emulator" -list-avds` to find another name.
 Choose an image with Bluetooth LE enabled and no lock screen PIN. The tests
 were verified on Linux with KVM, Android Emulator 36.4.10 and the Android
 36.1 Google Play x86_64 image.
+
+On Apple Silicon, use an arm64-v8a image and install the
+`aarch64-linux-android` Rust target instead of the x86_64 one. All
+the tests were verified on macOS with Android Emulator 37.3.10 and the Android
+36 AOSP arm64-v8a image.
 
 Install the [Bluey-UI Android build prerequisites](../bluey-ui/README.md#building-on-android),
 SDK Platform Tools and the Android Emulator. The runner defaults to the NDK
