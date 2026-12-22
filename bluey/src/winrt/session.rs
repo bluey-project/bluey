@@ -148,6 +148,7 @@ struct WinrtSessionInner {
 
 #[derive(Clone, Debug)]
 struct WinrtPeripheral {
+    /// In the same byte order as [`MAC`] (see [`swap_address_order`])
     address: u64,
     peripheral_handle: PeripheralHandle,
     inner: Arc<StdRwLock<WinrtPeripheralInner>>,
@@ -421,7 +422,7 @@ impl WinrtSession {
         let backend_bus = self.inner.backend_bus.clone();
 
         let address = match args.BluetoothAddress() {
-            Ok(addr) => addr,
+            Ok(addr) => swap_address_order(addr),
             Err(_e) => {
                 return;
             }
@@ -617,10 +618,12 @@ impl WinrtSession {
         // a device for every peripheral discovered via advertising packets - we only
         // need a device once an application is interested in connecting to the
         // peripheral)
-        let device = BluetoothLEDevice::FromBluetoothAddressAsync(winrt_peripheral.address)
-            .map_err(|_| Error::PeripheralUnreachable)?
-            .await
-            .map_err(|_| Error::PeripheralUnreachable)?;
+        let device = BluetoothLEDevice::FromBluetoothAddressAsync(swap_address_order(
+            winrt_peripheral.address,
+        ))
+        .map_err(|_| Error::PeripheralUnreachable)?
+        .await
+        .map_err(|_| Error::PeripheralUnreachable)?;
 
         //let device = self.ensure_device_with_connection_status_handler(&winrt_peripheral).await?;
         //let device = self.get_ble_device(&winrt_peripheral)?;
@@ -880,7 +883,7 @@ impl WinrtSession {
     /*
     async fn attach_device_with_connection_handler(&self, winrt_peripheral: &WinrtPeripheral)
                                                    -> Result<BluetoothLEDevice> {
-        let device = BluetoothLEDevice::FromBluetoothAddressAsync(winrt_peripheral.address)
+        let device = BluetoothLEDevice::FromBluetoothAddressAsync(swap_address_order(winrt_peripheral.address))
             .map_err(|_| Error::PeripheralUnreachable)?
             .await
             .map_err(|_| Error::PeripheralUnreachable)?;
@@ -1803,4 +1806,21 @@ impl From<GattCharacteristicProperties> for CharacteristicProperties {
 
         props
     }
+}
+
+/// Converts an address between the byte order used by Windows and by [`MAC`]
+///
+/// Windows has the first octet of the address (as it's normally written) in the most
+/// significant of the lower 48 bits, while `MAC` has it in the least significant byte.
+fn swap_address_order(address: u64) -> u64 {
+    address.swap_bytes() >> 16
+}
+
+#[test]
+fn windows_address_order() {
+    let windows_address = 0xF1E2D3C4B5A6;
+    let address = swap_address_order(windows_address);
+    assert_eq!(MAC(address).to_string(), "F1:E2:D3:C4:B5:A6");
+    assert_eq!(try_u64_from_mac48_str("F1:E2:D3:C4:B5:A6"), Some(address));
+    assert_eq!(swap_address_order(address), windows_address);
 }
