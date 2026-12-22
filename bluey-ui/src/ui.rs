@@ -1516,3 +1516,30 @@ impl State {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // The databases are only parsed on demand, so this also checks that they're valid
+    #[test]
+    fn database_names_are_unambiguous() {
+        for (db, index) in [
+            (&*SERVICES_DB, &*SERVICE_UUIDS),
+            (&*CHARACTERISTICS_DB, &*CHARACTERISTIC_UUIDS),
+            (&*DESCRIPTORS_DB, &*DESCRIPTOR_UUIDS),
+        ] {
+            assert!(!db.is_empty());
+            for entry in db {
+                assert_eq!(entry.name, index[&entry.uuid].name, "{}", entry.uuid);
+            }
+        }
+
+        let device_information = bluey::uuid::uuid_from_u16(0x180A);
+        assert_eq!(
+            SERVICE_UUIDS[&device_information].name,
+            "Device Information"
+        );
+        assert_eq!(COMPANY_NAMES[&0x004C], "Apple, Inc.");
+    }
+}
