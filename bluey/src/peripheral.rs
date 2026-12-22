@@ -12,6 +12,7 @@ use uuid::Uuid;
 use tokio::sync::{broadcast, mpsc};
 use tokio_stream::wrappers::BroadcastStream;
 
+use crate::l2cap::{L2capChannel, L2capSecurity};
 use crate::service::Service;
 use crate::session::Session;
 use crate::{fake, Address, Error, MacAddressType, PeripheralHandle, Result, MAC};
@@ -214,6 +215,34 @@ impl Peripheral {
             .peripheral_read_rssi(self.peripheral_handle)
             .await?;
         Ok(rssi)
+    }
+
+    /// Opens an L2CAP connection-oriented channel to the peripheral.
+    ///
+    /// The peripheral needs to be connected, and to be listening on the given PSM. There's no
+    /// standard way to discover PSMs, but peripherals often provide them with a GATT
+    /// characteristic. The PSMs that are assigned dynamically are from 0x80 to 0xFF.
+    ///
+    /// # Portability
+    ///
+    /// This isn't possible on Windows or the Web, where it returns [`Error::Unsupported`]. Use
+    /// [`Session::supports_l2cap`] to check for support.
+    ///
+    /// On macOS and iOS there can only be one channel at a time for each PSM of a peripheral,
+    /// and [`L2capSecurity::Encrypted`] isn't supported.
+    pub async fn open_l2cap_channel(
+        &self, psm: u16, security: L2capSecurity,
+    ) -> Result<L2capChannel> {
+        if !self.session.supports_l2cap() {
+            return Err(Error::Unsupported);
+        }
+        self.check_connected()?;
+        let stream = self
+            .session
+            .backend_api()
+            .peripheral_open_l2cap_channel(self.peripheral_handle, psm, security)
+            .await?;
+        Ok(L2capChannel::new(stream, self.clone(), psm))
     }
 
     /// Queries whether a particular service UUID has been discovered for

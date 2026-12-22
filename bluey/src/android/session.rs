@@ -29,6 +29,7 @@ use super::{
     bindings, AndroidSessionHandle, GattCharacteristic, GattDescriptor, GattService, ScanResult,
 };
 use crate::characteristic::{CharacteristicProperties, WriteType};
+use crate::l2cap::{BackendL2capStream, L2capSecurity};
 use crate::session::{AndroidConfig, BackendSession, Filter, SessionConfig};
 use crate::{try_u64_from_mac48_str, DescriptorHandle, GattError};
 use crate::{Address, AddressType, AndroidPermission, MAC};
@@ -2490,6 +2491,9 @@ impl BackendSession for AndroidSession {
     fn supports_declare_peripheral(&self) -> bool {
         true
     }
+    fn supports_l2cap(&self) -> bool {
+        false
+    }
     fn has_scan_permission(&self) -> bool {
         self.jvm
             .attach_current_thread(|env| {
@@ -2660,6 +2664,12 @@ impl BackendSession for AndroidSession {
         })?;
 
         self.gatt_response(oneshot_rx).await
+    }
+
+    async fn peripheral_open_l2cap_channel(
+        &self, _peripheral_handle: PeripheralHandle, _psm: u16, _security: L2capSecurity,
+    ) -> Result<Box<dyn BackendL2capStream>> {
+        Err(Error::Unsupported)
     }
 
     async fn peripheral_discover_gatt_services(

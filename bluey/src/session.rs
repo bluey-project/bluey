@@ -23,6 +23,7 @@ use uuid::Uuid;
 
 use crate::characteristic::{self, Characteristic, CharacteristicProperties, WriteType};
 use crate::descriptor::Descriptor;
+use crate::l2cap::{BackendL2capStream, L2capSecurity};
 use crate::peripheral::{self, Peripheral, WeakPeripheral};
 use crate::service::{self, Service};
 use crate::{
@@ -182,6 +183,7 @@ pub(crate) trait BackendSession {
     fn supports_scanning(&self) -> bool;
     fn supports_select_peripheral(&self) -> bool;
     fn supports_declare_peripheral(&self) -> bool;
+    fn supports_l2cap(&self) -> bool;
     fn has_scan_permission(&self) -> bool;
     fn has_connect_permission(&self) -> bool;
 
@@ -208,6 +210,12 @@ pub(crate) trait BackendSession {
     fn peripheral_drop_gatt_state(&self, peripheral_handle: PeripheralHandle);
 
     async fn peripheral_read_rssi(&self, peripheral_handle: PeripheralHandle) -> Result<i16>;
+
+    /// Any open channels, and requests to open them, need to end when the peripheral
+    /// disconnects.
+    async fn peripheral_open_l2cap_channel(
+        &self, peripheral_handle: PeripheralHandle, psm: u16, security: L2capSecurity,
+    ) -> Result<Box<dyn BackendL2capStream>>;
 
     async fn peripheral_discover_gatt_services(
         &self, peripheral_handle: PeripheralHandle, of_interest_hint: Option<Vec<Uuid>>,
@@ -1869,6 +1877,11 @@ impl Session {
 
     pub fn supports_declare_peripheral(&self) -> bool {
         self.backend.api().supports_declare_peripheral()
+    }
+
+    /// Whether [`Peripheral::open_l2cap_channel`] is available
+    pub fn supports_l2cap(&self) -> bool {
+        self.backend.api().supports_l2cap()
     }
 
     /// Check if the application has permission to scan for Bluetooth devices.

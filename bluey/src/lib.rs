@@ -18,6 +18,8 @@ pub mod uuid;
 
 pub mod session;
 
+pub mod l2cap;
+
 pub mod peripheral;
 use peripheral::Peripheral;
 

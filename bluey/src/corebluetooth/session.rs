@@ -30,14 +30,15 @@ use crate::corebluetooth::uuid_ext::UuidExt;
 use crate::uuid::BluetoothUuid;
 
 use objc2_core_bluetooth::{
-    CBCentralManager, CBCentralManagerDelegate, CBCharacteristic, CBManager, CBManagerAuthorization,
-    CBManagerState, CBPeripheral, CBPeripheralDelegate, CBService, CBUUID,
+    CBCentralManager, CBCentralManagerDelegate, CBCharacteristic, CBManager,
+    CBManagerAuthorization, CBManagerState, CBPeripheral, CBPeripheralDelegate, CBService, CBUUID,
 };
 use objc2_foundation::{
     MainThreadMarker, NSArray, NSData, NSDictionary, NSNumber, NSObject, NSObjectProtocol, NSString,
 };
 
 use crate::characteristic::WriteType;
+use crate::l2cap::{BackendL2capStream, L2capSecurity};
 use crate::session::{BackendSession, Filter};
 use crate::{
     Address, AddressType, BackendEvent, BackendPeripheralProperty, CacheMode, CharacteristicHandle,
@@ -141,6 +142,10 @@ impl BackendSession for CoreBluetoothSession {
     }
 
     fn supports_declare_peripheral(&self) -> bool {
+        false
+    }
+
+    fn supports_l2cap(&self) -> bool {
         false
     }
 
@@ -258,6 +263,12 @@ impl BackendSession for CoreBluetoothSession {
         response_rx
             .await
             .map_err(|_| Error::Other(anyhow::anyhow!("RSSI request was cancelled")))?
+    }
+
+    async fn peripheral_open_l2cap_channel(
+        &self, _peripheral_handle: PeripheralHandle, _psm: u16, _security: L2capSecurity,
+    ) -> Result<Box<dyn BackendL2capStream>> {
+        Err(Error::Unsupported)
     }
 
     async fn peripheral_discover_gatt_services(

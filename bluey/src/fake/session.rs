@@ -11,6 +11,7 @@ use tokio_stream::wrappers::BroadcastStream;
 
 use uuid::Uuid;
 
+use crate::l2cap::{BackendL2capStream, L2capSecurity};
 use crate::session::{BackendSession, Filter, SessionConfig};
 use crate::{
     fake, Address, BackendEvent, CharacteristicHandle, DescriptorHandle, Error, PeripheralHandle,
@@ -38,6 +39,9 @@ impl BackendSession for FakeSession {
     }
     fn supports_declare_peripheral(&self) -> bool {
         true
+    }
+    fn supports_l2cap(&self) -> bool {
+        false
     }
     fn has_scan_permission(&self) -> bool {
         true
@@ -73,6 +77,12 @@ impl BackendSession for FakeSession {
 
     async fn peripheral_read_rssi(&self, peripheral_handle: PeripheralHandle) -> Result<i16> {
         todo!();
+    }
+
+    async fn peripheral_open_l2cap_channel(
+        &self, _peripheral_handle: PeripheralHandle, _psm: u16, _security: L2capSecurity,
+    ) -> Result<Box<dyn BackendL2capStream>> {
+        Err(Error::Unsupported)
     }
 
     async fn peripheral_discover_gatt_services(

@@ -25,6 +25,7 @@ use uuid::Uuid;
 
 use super::bearer::{Bearers, Bus};
 use crate::characteristic::{CharacteristicProperties, WriteType};
+use crate::l2cap::{BackendL2capStream, L2capSecurity};
 use crate::session::{BackendSession, Filter, SessionConfig};
 use crate::{
     linux, try_u64_from_mac48_str, Address, AddressType, BackendEvent, BackendPeripheralProperty,
@@ -494,6 +495,9 @@ impl BackendSession for LinuxSession {
     fn supports_declare_peripheral(&self) -> bool {
         true
     }
+    fn supports_l2cap(&self) -> bool {
+        false
+    }
     fn has_scan_permission(&self) -> bool {
         true // Linux doesn't require explicit scan permissions
     }
@@ -700,6 +704,12 @@ impl BackendSession for LinuxSession {
         // BlueZ only knows the RSSI of devices that it has recently seen advertising, which
         // usually excludes connected devices.
         peripheral.device.rssi().await?.ok_or(Error::Unsupported)
+    }
+
+    async fn peripheral_open_l2cap_channel(
+        &self, _peripheral_handle: PeripheralHandle, _psm: u16, _security: L2capSecurity,
+    ) -> Result<Box<dyn BackendL2capStream>> {
+        Err(Error::Unsupported)
     }
 
     async fn peripheral_discover_gatt_services(

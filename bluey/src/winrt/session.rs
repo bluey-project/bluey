@@ -39,6 +39,7 @@ use uuid::Uuid;
 
 use crate::characteristic::CharacteristicProperties;
 use crate::descriptor::Descriptor;
+use crate::l2cap::{BackendL2capStream, L2capSecurity};
 use crate::service::Service;
 use crate::session::{BackendSession, Filter, Session, SessionConfig};
 use crate::winrt::bindings;
@@ -1156,6 +1157,9 @@ impl BackendSession for WinrtSession {
     fn supports_declare_peripheral(&self) -> bool {
         true
     }
+    fn supports_l2cap(&self) -> bool {
+        false
+    }
     fn has_scan_permission(&self) -> bool {
         true // Windows doesn't require explicit scan permissions
     }
@@ -1316,6 +1320,12 @@ impl BackendSession for WinrtSession {
 
     async fn peripheral_read_rssi(&self, peripheral_handle: PeripheralHandle) -> Result<i16> {
         // Currently windows only exposes RSSI via advertising packets
+        Err(Error::Unsupported)
+    }
+
+    async fn peripheral_open_l2cap_channel(
+        &self, _peripheral_handle: PeripheralHandle, _psm: u16, _security: L2capSecurity,
+    ) -> Result<Box<dyn BackendL2capStream>> {
         Err(Error::Unsupported)
     }
 

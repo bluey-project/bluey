@@ -21,6 +21,7 @@ use web_sys::{
 use uuid::Uuid;
 
 use crate::characteristic::{CharacteristicProperties, WriteType};
+use crate::l2cap::{BackendL2capStream, L2capSecurity};
 use crate::session::{BackendSession, Filter, SessionConfig};
 use crate::{
     Address, BackendEvent, BackendPeripheralProperty, CharacteristicHandle, DescriptorHandle,
@@ -397,6 +398,9 @@ impl BackendSession for WebSession {
     fn supports_declare_peripheral(&self) -> bool {
         false
     }
+    fn supports_l2cap(&self) -> bool {
+        false
+    }
     fn has_scan_permission(&self) -> bool {
         false // Web platform doesn't support scanning
     }
@@ -501,6 +505,12 @@ impl BackendSession for WebSession {
 
     async fn peripheral_read_rssi(&self, _peripheral_handle: PeripheralHandle) -> Result<i16> {
         // Web Bluetooth API doesn't provide RSSI reading after connection
+        Err(Error::Unsupported)
+    }
+
+    async fn peripheral_open_l2cap_channel(
+        &self, _peripheral_handle: PeripheralHandle, _psm: u16, _security: L2capSecurity,
+    ) -> Result<Box<dyn BackendL2capStream>> {
         Err(Error::Unsupported)
     }
 
