@@ -11,6 +11,7 @@ import android.bluetooth.BluetoothGattDescriptor;
 import android.bluetooth.BluetoothGattService;
 import android.bluetooth.BluetoothManager;
 import android.bluetooth.BluetoothProfile;
+import android.bluetooth.BluetoothSocket;
 import android.bluetooth.le.BluetoothLeScanner;
 import android.bluetooth.le.ScanCallback;
 import android.bluetooth.le.ScanFilter;
@@ -38,6 +39,7 @@ import android.Manifest;
 import io.github.jni_rs.jbindgen.RustPrimitive;
 import io.github.jni_rs.jbindgen.RustSkip;
 
+import java.io.IOException;
 import java.lang.ref.WeakReference;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -735,6 +737,32 @@ public class BleSession /*implements Closeable*/ {
     // After disconnecting from a device we will invalidate all gatt service,
     // characteristic and descriptor state. Since we maintain descriptor
     // IDs in Java we need to clear those...
+    @SuppressLint("MissingPermission")
+    public BluetoothSocket createL2capSocket(BleDevice device, int psm, boolean encrypted) throws IOException {
+        return encrypted
+                ? device.device.createL2capChannel(psm)
+                : device.device.createInsecureL2capChannel(psm);
+    }
+
+    // These block, except that closeL2capSocket interrupts the others
+
+    @SuppressLint("MissingPermission")
+    public void connectL2capSocket(BluetoothSocket socket) throws IOException {
+        socket.connect();
+    }
+
+    public int readL2capSocket(BluetoothSocket socket, byte[] buffer) throws IOException {
+        return socket.getInputStream().read(buffer);
+    }
+
+    public void writeL2capSocket(BluetoothSocket socket, byte[] data) throws IOException {
+        socket.getOutputStream().write(data);
+    }
+
+    public void closeL2capSocket(BluetoothSocket socket) throws IOException {
+        socket.close();
+    }
+
     public void clearDeviceGattState(BleDevice device) {
         device.clearGattState();
     }

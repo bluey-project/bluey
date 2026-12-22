@@ -25,6 +25,7 @@ use uuid::Uuid;
 use super::bindings::io::github::bluey_project::bluey::{
     BleDevice, BleSession, BleSessionAPI, BleSessionNativeInterface,
 };
+use super::l2cap;
 use super::{
     bindings, AndroidSessionHandle, GattCharacteristic, GattDescriptor, GattService, ScanResult,
 };
@@ -44,7 +45,7 @@ static NEXT_SESSION_ID: AtomicI64 = AtomicI64::new(1);
 
 // Generated methods leave Java exceptions pending. Clear them before continuing
 // the I/O loop or returning from a native callback, including on permission loss.
-trait JniResultExt<T> {
+pub(super) trait JniResultExt<T> {
     fn catch(self, env: &mut Env) -> Result<T>;
 }
 
@@ -398,6 +399,9 @@ struct AndroidPeripheralState {
     // task hold could fail to upgrade and then the task won't exit
     // cleanly)
     io_task_cancellation: Option<tokio::sync::oneshot::Sender<(AndroidSession)>>,
+
+    // Android can keep the peripheral connected for as long as one of these is open
+    l2cap_sockets: Vec<Weak<l2cap::Socket>>,
 }
 
 #[derive(Debug)]
@@ -957,6 +961,7 @@ impl AndroidSession {
                             io_bus_tx: None,
                             callback_tx: None,
                             io_task_cancellation: None,
+                            l2cap_sockets: vec![],
                         }),
                         io: tokio::sync::Mutex::new(AndroidPeripheralIOTask {
                             io_bus_tx: None,
@@ -1718,6 +1723,16 @@ impl AndroidSession {
                     // abort the IO loop and disconnect / close the device
                 }
             }
+        }
+    }
+
+    fn close_l2cap_sockets(&self, peripheral_handle: PeripheralHandle) {
+        let Ok(android_peripheral) = self.android_peripheral_from_handle(peripheral_handle) else {
+            return;
+        };
+        let sockets = std::mem::take(&mut android_peripheral.state.write().unwrap().l2cap_sockets);
+        for socket in sockets.iter().filter_map(Weak::upgrade) {
+            socket.on_disconnected();
         }
     }
 
@@ -2492,7 +2507,7 @@ impl BackendSession for AndroidSession {
         true
     }
     fn supports_l2cap(&self) -> bool {
-        false
+        true
     }
     fn has_scan_permission(&self) -> bool {
         self.jvm
@@ -2636,6 +2651,7 @@ impl BackendSession for AndroidSession {
     }
 
     async fn peripheral_disconnect(&self, peripheral_handle: PeripheralHandle) -> Result<()> {
+        self.close_l2cap_sockets(peripheral_handle);
         // TODO: add a try_peripheral_drop_gatt_state method which returns
         // a Result
         self.peripheral_drop_gatt_state(peripheral_handle);
@@ -2643,6 +2659,7 @@ impl BackendSession for AndroidSession {
     }
 
     fn peripheral_drop_gatt_state(&self, peripheral_handle: PeripheralHandle) {
+        self.close_l2cap_sockets(peripheral_handle);
         if let Err(err) = self.cancel_peripheral_io_task(peripheral_handle) {
             error!("Failed to cancel IO task for peripheral {peripheral_handle:?}: {err}");
         }
@@ -2667,9 +2684,25 @@ impl BackendSession for AndroidSession {
     }
 
     async fn peripheral_open_l2cap_channel(
-        &self, _peripheral_handle: PeripheralHandle, _psm: u16, _security: L2capSecurity,
+        &self, peripheral_handle: PeripheralHandle, psm: u16, security: L2capSecurity,
     ) -> Result<Box<dyn BackendL2capStream>> {
-        Err(Error::Unsupported)
+        self.require_connect()?;
+        let android_peripheral = self.android_peripheral_from_handle(peripheral_handle)?;
+        let socket = self.jvm.attach_current_thread(|env| {
+            let device = self.get_ble_device(env, &android_peripheral)?;
+            let socket = l2cap::Socket::new(env, &self.jsession, &device, psm, security)?;
+            let socket = Arc::new(socket);
+
+            let mut state_guard = android_peripheral.state.write().unwrap();
+            if state_guard.link != LinkState::Connected {
+                return Err(Error::PeripheralUnreachable);
+            }
+            let sockets = &mut state_guard.l2cap_sockets;
+            sockets.retain(|socket| socket.strong_count() > 0);
+            sockets.push(Arc::downgrade(&socket));
+            Ok(socket)
+        })?;
+        Ok(Box::new(l2cap::connect(socket).await?))
     }
 
     async fn peripheral_discover_gatt_services(

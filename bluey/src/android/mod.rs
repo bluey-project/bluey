@@ -1,4 +1,5 @@
 mod bindings;
+mod l2cap;
 pub(crate) mod session;
 
 // The unsafe jbindgen mapping requires the same ABI as a Java long. Every
@@ -22,4 +23,5 @@ impl From<AndroidSessionHandle> for jni::sys::jlong {
 jni::bind_java_type! { GattService => "android.bluetooth.BluetoothGattService" }
 jni::bind_java_type! { GattCharacteristic => "android.bluetooth.BluetoothGattCharacteristic" }
 jni::bind_java_type! { GattDescriptor => "android.bluetooth.BluetoothGattDescriptor" }
+jni::bind_java_type! { L2capSocket => "android.bluetooth.BluetoothSocket" }
 jni::bind_java_type! { ScanResult => "android.bluetooth.le.ScanResult" }

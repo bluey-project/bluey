@@ -31,6 +31,7 @@ pub mod io {
                         crate::android::GattCharacteristic => "android.bluetooth.BluetoothGattCharacteristic",
                         crate::android::GattDescriptor => "android.bluetooth.BluetoothGattDescriptor",
                         crate::android::GattService => "android.bluetooth.BluetoothGattService",
+                        crate::android::L2capSocket => "android.bluetooth.BluetoothSocket",
                         crate::android::ScanResult => "android.bluetooth.le.ScanResult",
                         crate::android::bindings::io::github::bluey_project::bluey::BleDevice => "io.github.bluey_project.bluey.BleDevice",
                         unsafe crate::android::AndroidSessionHandle => long,
@@ -88,8 +89,14 @@ pub mod io {
                         fn check_bluetooth_scan_permission() -> jboolean,
                         fn clear_device_gatt_state(device: crate::android::bindings::io::github::bluey_project::bluey::BleDevice),
                         fn close_device_gatt(device: crate::android::bindings::io::github::bluey_project::bluey::BleDevice),
+                        #[allow(non_snake_case)]
+                        fn close_l2cap_socket(socket: crate::android::L2capSocket),
                         fn connect_device_gatt(device: crate::android::bindings::io::github::bluey_project::bluey::BleDevice, device_handle: jlong, autoconnect: jboolean),
+                        #[allow(non_snake_case)]
+                        fn connect_l2cap_socket(socket: crate::android::L2capSocket),
                         fn context() -> "android.content.Context",
+                        #[allow(non_snake_case)]
+                        fn create_l2cap_socket(device: crate::android::bindings::io::github::bluey_project::bluey::BleDevice, psm: jint, encrypted: jboolean) -> crate::android::L2capSocket,
                         fn disconnect_device_gatt(device: crate::android::bindings::io::github::bluey_project::bluey::BleDevice),
                         fn discover_device_services(device: crate::android::bindings::io::github::bluey_project::bluey::BleDevice) -> jboolean,
                         fn get_characteristic_descriptors(characteristic: crate::android::GattCharacteristic) -> JList,
@@ -110,6 +117,8 @@ pub mod io {
                         static fn on_companion_chooser_result(result_code: jint, data: "android.content.Intent"),
                         fn permission_state() -> jint,
                         fn read_device_rssi(device: crate::android::bindings::io::github::bluey_project::bluey::BleDevice) -> jboolean,
+                        #[allow(non_snake_case)]
+                        fn read_l2cap_socket(socket: crate::android::L2capSocket, buffer: jbyte[]) -> jint,
                         fn reconnect_device_gatt(device: crate::android::bindings::io::github::bluey_project::bluey::BleDevice) -> jboolean,
                         fn refresh_permissions(),
                         fn report_permissions(requested: jint, cancelled: jboolean, failed: jboolean),
@@ -139,6 +148,8 @@ pub mod io {
                         fn start_scanning() -> jint,
                         fn stop_scanning(),
                         fn supports_companion_picker() -> jboolean,
+                        #[allow(non_snake_case)]
+                        fn write_l2cap_socket(socket: crate::android::L2capSocket, data: jbyte[]),
                     },
                     native_methods {
                         fn on_characteristic_changed(session_handle: crate::android::AndroidSessionHandle, device_handle: jlong, service_instance_id: jint, characteristic_instance_id: jint, value: jbyte[]),

@@ -32,6 +32,7 @@ package=io.github.bluey_project.bluey
     --type-map 'crate::android::GattService=>android.bluetooth.BluetoothGattService' \
     --type-map 'crate::android::GattCharacteristic=>android.bluetooth.BluetoothGattCharacteristic' \
     --type-map 'crate::android::GattDescriptor=>android.bluetooth.BluetoothGattDescriptor' \
+    --type-map 'crate::android::L2capSocket=>android.bluetooth.BluetoothSocket' \
     --type-map 'crate::android::ScanResult=>android.bluetooth.le.ScanResult' \
     -o "$tmp" ../java/src/main/java/io/github/bluey_project/bluey/*.java
 test -s "$tmp"
