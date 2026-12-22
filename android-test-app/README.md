@@ -63,7 +63,7 @@ cargo test -p android-test-app permissions_revoked -- --ignored --nocapture
   the app, against a peripheral with the same services as
   [ios-test-peripheral](../ios-test-peripheral/README.md). These cover writes,
   refused requests, descriptors, indications, overlapping requests,
-  disconnecting from the app and reconnecting.
+  L2CAP channels, disconnecting from the app and reconnecting.
 - `activity_restarts` changes the system theme while the app is open, then has
   Android destroy the activity in the background and reopens it. It checks that
   scanning still works each time.

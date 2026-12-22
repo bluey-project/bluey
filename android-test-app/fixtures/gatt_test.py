@@ -15,6 +15,7 @@ from bumble.att import ATT_Error, ErrorCode
 from bumble.core import UUID
 from bumble.device import Device
 from bumble.gatt import Characteristic, CharacteristicValue, Descriptor, Service
+from bumble.l2cap import LeCreditBasedChannelSpec
 from bumble.transport import open_transport
 
 READ = Characteristic.Properties.READ
@@ -52,6 +53,42 @@ class Counter:
             await asyncio.sleep(self.interval)
             await send(self.characteristic, struct.pack("<I", count))
             count += 1
+
+
+class L2capServer:
+    """Accepts channels that do what their first byte says, like ios-test-peripheral."""
+
+    def __init__(self, device):
+        self.received = 0
+        self.server = device.create_l2cap_server(LeCreditBasedChannelSpec(), self.on_channel)
+
+    def on_channel(self, channel):
+        mode = None
+        received = 0
+
+        async def send_pattern():
+            channel.write(bytes(i % 251 for i in range(100_000)))
+            await channel.drain()
+            # Data that's still on its way would be discarded, including by Android if the app
+            # hasn't read it yet. This is long enough for the test that's slow to read.
+            await asyncio.sleep(4)
+            await channel.disconnect()
+
+        def on_data(data):
+            nonlocal mode, received
+            received += len(data)
+            if mode is None and data:
+                mode, data = data[:1], data[1:]
+                if mode == b"s":
+                    self.task = asyncio.create_task(send_pattern())
+            if mode == b"e" and data:
+                channel.write(data)
+
+        def on_close():
+            self.received = received
+
+        channel.sink = on_data
+        channel.on(channel.EVENT_CLOSE, on_close)
 
 
 def refuse(code):
@@ -112,6 +149,19 @@ async def main():
         device.add_service(included)
         device.add_service(
             Service(test_uuid(0x0001), characteristics, included_services=[included])
+        )
+
+        l2cap = L2capServer(device)
+        psm = struct.pack("<H", l2cap.server.psm)
+        read_received = CharacteristicValue(read=lambda _: struct.pack("<I", l2cap.received))
+        device.add_service(
+            Service(
+                test_uuid(0x0020),
+                [
+                    Characteristic(test_uuid(0x0021), READ, READABLE, psm),
+                    Characteristic(test_uuid(0x0022), READ, READABLE, read_received),
+                ],
+            )
         )
 
         await device.power_on()

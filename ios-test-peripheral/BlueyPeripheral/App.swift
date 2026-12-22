@@ -10,7 +10,97 @@ import SwiftUI
 //     B1E70005 notify: UInt32 LE counter from 0 per subscription, 5 a second
 //     B1E70006 indicate: same counter, once a second
 //     B1E70007 read/write: always fails (read not permitted / write not permitted)
+//   B1E70020  primary
+//     B1E70021 read: the PSM of an L2CAP channel, as UInt16 LE, which iOS chooses. The first
+//       byte sent to the channel says what it does:
+//         "e": echoes everything that follows
+//         "s": sends 100000 bytes, counting up from 0 and wrapping after 250, then closes
+//         "r": only receives
+//       There's only one PSM because iOS refuses connections to any others that are published.
+//     B1E70022 read: how many bytes the last channel to close had received, as UInt32 LE
 func id(_ n: String) -> CBUUID { CBUUID(string: "B1E7\(n)-5A3F-4DF6-B802-3D3011084818") }
+
+let sourceData = Data((0..<100_000).map { UInt8($0 % 251) })
+
+/// One end of an L2CAP channel
+final class Channel: NSObject, StreamDelegate {
+    private let channel: CBL2CAPChannel
+    private let input: InputStream
+    private let output: OutputStream
+    private var unsent = Data()
+    private var mode: UInt8?
+    private let onClose: (Channel, String) -> Void
+    private(set) var received = 0
+    private var isFinishing = false
+    private var isClosed = false
+
+    init(_ channel: CBL2CAPChannel, onClose: @escaping (Channel, String) -> Void) {
+        self.channel = channel
+        input = channel.inputStream
+        output = channel.outputStream
+        self.onClose = onClose
+        super.init()
+        for stream in [input, output] as [Stream] {
+            stream.delegate = self
+            stream.schedule(in: .main, forMode: .common)
+            stream.open()
+        }
+    }
+
+    private func close(_ reason: String) {
+        guard !isClosed else { return }
+        isClosed = true
+        for stream in [input, output] as [Stream] {
+            stream.delegate = nil
+            stream.close()
+            stream.remove(from: .main, forMode: .common)
+        }
+        onClose(self, "\(reason) after receiving \(received) bytes")
+    }
+
+    // Closing the stream would discard anything that iOS hasn't sent yet, and it doesn't say when
+    // it has. The delay is long enough for tests that are slow to read.
+    private func finish() {
+        guard !isFinishing else { return }
+        isFinishing = true
+        DispatchQueue.main.asyncAfter(deadline: .now() + 4) { [weak self] in self?.close("finished") }
+    }
+
+    func stream(_ stream: Stream, handle event: Stream.Event) {
+        switch event {
+        case .hasBytesAvailable, .hasSpaceAvailable: pump()
+        case .endEncountered: close("closed by peer")
+        case .errorOccurred: close("failed (\(stream.streamError?.localizedDescription ?? "?"))")
+        default: break
+        }
+    }
+
+    // Nothing more is read until the last data has been echoed, so the peer has to wait.
+    private func pump() {
+        while !isClosed {
+            while !unsent.isEmpty && output.hasSpaceAvailable {
+                let n = unsent.withUnsafeBytes {
+                    output.write($0.bindMemory(to: UInt8.self).baseAddress!, maxLength: $0.count)
+                }
+                guard n > 0 else { return }
+                unsent = Data(unsent.dropFirst(n))
+            }
+            guard unsent.isEmpty else { return }
+            if mode == UInt8(ascii: "s") { finish(); return }
+            guard input.hasBytesAvailable else { return }
+            var buffer = [UInt8](repeating: 0, count: 8192)
+            let n = input.read(&buffer, maxLength: buffer.count)
+            guard n > 0 else { return }
+            received += n
+            unsent = Data(buffer[..<n])
+            if mode == nil {
+                mode = unsent.first
+                unsent = mode == UInt8(ascii: "s") ? sourceData : Data(unsent.dropFirst())
+            }
+            if mode == UInt8(ascii: "r") { unsent = Data() }
+        }
+    }
+}
 
 final class Peripheral: NSObject, ObservableObject, CBPeripheralManagerDelegate {
     @Published var status = "Starting"
@@ -20,6 +110,9 @@ final class Peripheral: NSObject, ObservableObject, CBPeripheralManagerDelegate 
     private var counters: [CBUUID: UInt32] = [:]
     private var subscribed: Set<CBUUID> = []
     private var pending: [CBMutableService] = []
+    private var psm: CBL2CAPPSM = 0
+    private var lastReceived = 0
+    private var channels: Set<Channel> = []
     private var ticks = 0
     private var timer: Timer?
 
@@ -45,6 +138,27 @@ final class Peripheral: NSObject, ObservableObject, CBPeripheralManagerDelegate 
             return
         }
         m.removeAllServices()
+        m.publishL2CAPChannel(withEncryption: false)
+    }
+
+    func peripheralManager(_ m: CBPeripheralManager, didPublishL2CAPChannel psm: CBL2CAPPSM, error: Error?) {
+        log("published L2CAP PSM \(psm) \(error.map { "ERROR \($0)" } ?? "ok")")
+        if let error { status = "Failed: \(error.localizedDescription)"; return }
+        self.psm = psm
+        addServices()
+    }
+
+    func peripheralManager(_ m: CBPeripheralManager, didOpen channel: CBL2CAPChannel?, error: Error?) {
+        guard let channel else { log("L2CAP open failed \(error.map { "\($0)" } ?? "")"); return }
+        log("L2CAP opened")
+        channels.insert(Channel(channel) { [weak self] channel, reason in
+            self?.log("L2CAP \(reason)")
+            self?.lastReceived = channel.received
+            self?.channels.remove(channel)
+        })
+    }
+
+    private func addServices() {
         let included = CBMutableService(type: id("0010"), primary: false)
         included.characteristics = [CBMutableCharacteristic(type: id("0011"), properties: .read, value: Data("included".utf8), permissions: .readable)]
         let hr = CBMutableService(type: CBUUID(string: "180D"), primary: true)
@@ -60,7 +174,11 @@ final class Peripheral: NSObject, ObservableObject, CBPeripheralManagerDelegate 
             fast, slow,
             CBMutableCharacteristic(type: id("0007"), properties: [.read, .write], value: nil, permissions: [.readable, .writeable]),
         ]
-        pending = [included, hr, test]
+        let l2cap = CBMutableService(type: id("0020"), primary: true)
+        l2cap.characteristics = ["0021", "0022"].map {
+            CBMutableCharacteristic(type: id($0), properties: .read, value: nil, permissions: .readable)
+        }
+        pending = [included, hr, test, l2cap]
         addNext()
     }
 
@@ -123,6 +241,8 @@ final class Peripheral: NSObject, ObservableObject, CBPeripheralManagerDelegate 
         switch r.characteristic.uuid {
         case id("0002"): value = Data("bluey-read".utf8)
         case id("0003"): value = echo
+        case id("0021"): value = withUnsafeBytes(of: psm.littleEndian) { Data($0) }
+        case id("0022"): value = withUnsafeBytes(of: UInt32(lastReceived).littleEndian) { Data($0) }
         default: m.respond(to: r, withResult: .readNotPermitted); return
         }
         guard r.offset <= value.count else { m.respond(to: r, withResult: .invalidOffset); return }

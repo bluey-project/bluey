@@ -5,12 +5,14 @@
 
 use bluey::{
     characteristic::{Characteristic, WriteType},
+    l2cap::{L2capChannel, L2capSecurity},
     peripheral::Peripheral,
     service::Service,
     session::{Filter, Session},
     uuid::uuid_from_u16,
     CacheMode, Event,
 };
+use futures::io::{AsyncReadExt, AsyncWriteExt};
 use futures::{Stream, StreamExt};
 use std::fmt::Debug;
 use std::future::Future;
@@ -49,6 +51,9 @@ const INCLUDED_SERVICE: Uuid = test_uuid(0x0010);
 // Bumble only supports including services with 16-bit UUIDs
 const BUMBLE_INCLUDED_SERVICE: Uuid = uuid_from_u16(0xFFF0);
 const INCLUDED_READ: Uuid = test_uuid(0x0011);
+const L2CAP_SERVICE: Uuid = test_uuid(0x0020);
+const L2CAP_PSM: Uuid = test_uuid(0x0021);
+const L2CAP_RECEIVED: Uuid = test_uuid(0x0022);
 
 const fn test_uuid(n: u128) -> Uuid {
     Uuid::from_u128(0xB1E70000_5A3F_4DF6_B802_3D3011084818 | (n << 96))
@@ -483,6 +488,132 @@ async fn test_included_service(
     }
 }
 
+/// Bounds I/O on an L2CAP channel, which can take a while
+async fn limit_io<T>(io: impl Future<Output = std::io::Result<T>>) -> Result<T, String> {
+    match timeout(Duration::from_secs(60), io).await {
+        Ok(result) => result.map_err(|err| format!("{err:?}")),
+        Err(_) => Err(TIMED_OUT.to_string()),
+    }
+}
+
+/// The repeating pattern sent by the source channel, which isn't aligned with any packet size
+fn pattern(len: usize) -> Vec<u8> {
+    (0..len).map(|i| (i % 251) as u8).collect()
+}
+
+async fn check_echo(report: &mut Report, name: &str, channel: L2capChannel, len: usize) {
+    let data = pattern(len);
+    let mut echoed = vec![0; len];
+    let start = Instant::now();
+    let (mut reader, mut writer) = channel.split();
+    let (w, r) = tokio::join!(
+        limit_io(async {
+            writer.write_all(b"e").await?;
+            writer.write_all(&data).await?;
+            writer.flush().await
+        }),
+        limit_io(reader.read_exact(&mut echoed))
+    );
+    let elapsed = start.elapsed();
+    let ok = w.is_ok() && r.is_ok() && echoed == data;
+    report.check(name, ok, (w, r, elapsed));
+    report.check_ok(&format!("{name}: close"), limit_io(writer.close()).await);
+}
+
+/// Returns the PSM that was tested
+async fn test_l2cap(
+    report: &mut Report, session: &Session, peripheral: &Peripheral,
+) -> Option<u16> {
+    let open = |psm| limit(peripheral.open_l2cap_channel(psm, L2capSecurity::None));
+    if !session.supports_l2cap() {
+        let r = open(0x80).await.map(drop);
+        report.check(
+            "L2CAP is unsupported",
+            r == Err("Unsupported".to_string()),
+            r,
+        );
+        return None;
+    }
+    let Some(service) = peripheral.service(L2CAP_SERVICE) else {
+        report.check("has L2CAP service", false, ());
+        return None;
+    };
+    report.check_ok(
+        "discover L2CAP service",
+        limit(service.discover_characteristics()).await,
+    );
+    sleep(Duration::from_millis(300)).await;
+    let characteristics = service.characteristics().unwrap_or_default();
+    let r = limit(find(&characteristics, L2CAP_PSM).read_value(CacheMode::Uncached)).await;
+    let psm = match r.as_deref() {
+        Ok(&[a, b]) => u16::from_le_bytes([a, b]),
+        _ => 0,
+    };
+    report.check("L2CAP PSM", psm != 0, r);
+    if psm == 0 {
+        return None;
+    }
+
+    for len in [1, 5000, 300_000] {
+        let name = format!("L2CAP echo {len} bytes");
+        match open(psm).await {
+            Ok(channel) => check_echo(report, &name, channel, len).await,
+            Err(err) => report.check(&name, false, err),
+        }
+    }
+
+    // Closing straight after writing shouldn't lose anything
+    match open(psm).await {
+        Ok(mut channel) => {
+            let data = vec![b'r'; 20_000];
+            let w = limit_io(channel.write_all(&data)).await;
+            let c = limit_io(channel.close()).await;
+            sleep(Duration::from_secs(1)).await;
+            let received = find(&characteristics, L2CAP_RECEIVED);
+            let received = limit(received.read_value(CacheMode::Uncached)).await;
+            let received = received.map(|value| read_counter(&value));
+            report.check(
+                "L2CAP close sends everything",
+                w.is_ok() && c.is_ok() && received == Ok(20_000),
+                (w, c, received),
+            );
+        }
+        Err(err) => report.check("open L2CAP sink", false, err),
+    }
+
+    // The peripheral has to wait for us, and we shouldn't lose what it sent before closing
+    match open(psm).await {
+        Ok(mut channel) => {
+            report.check_ok(
+                "L2CAP request source",
+                limit_io(channel.write_all(b"s")).await,
+            );
+            sleep(Duration::from_secs(2)).await;
+            let mut received = vec![];
+            let r = limit_io(channel.read_to_end(&mut received)).await;
+            report.check(
+                "L2CAP slow reader and close by peripheral",
+                r.is_ok() && received == pattern(100_000),
+                (r, received.len()),
+            );
+            let r = limit_io(channel.write_all(b"x")).await;
+            let refused = matches!(&r, Err(err) if err != TIMED_OUT);
+            report.check("L2CAP write after close", refused, r);
+        }
+        Err(err) => report.check("open L2CAP source", false, err),
+    }
+
+    // Nothing should be listening on the second PSM
+    let (a, b) = tokio::join!(open(psm), open(0xFE));
+    let ok = a.is_ok() && matches!(&b, Err(err) if err != TIMED_OUT);
+    report.check(
+        "overlapping accepted and refused L2CAP channels",
+        ok,
+        (a, b),
+    );
+    Some(psm)
+}
+
 /// Runs through everything from connecting to disconnecting. Returns early if
 /// there's no point in continuing.
 async fn test_connection(report: &mut Report, session: &Session, peripheral: &Peripheral) {
@@ -548,6 +679,15 @@ async fn test_connection(report: &mut Report, session: &Session, peripheral: &Pe
     test_descriptors(report, &characteristics).await;
     test_overlapping_requests(report, peripheral, &service, &characteristics).await;
 
+    let echo_psm = test_l2cap(report, session, peripheral).await;
+    let mut channel = None;
+    if let Some(psm) = echo_psm {
+        match limit(peripheral.open_l2cap_channel(psm, L2capSecurity::None)).await {
+            Ok(opened) => channel = Some(opened),
+            Err(err) => report.check("open L2CAP before disconnecting", false, err),
+        }
+    }
+
     // These are polled in order, so the others are in progress when disconnecting
     let read = find(&characteristics, READ);
     let echo = find(&characteristics, ECHO);
@@ -575,6 +715,13 @@ async fn test_connection(report: &mut Report, session: &Session, peripheral: &Pe
     })
     .await;
     report.check("disconnected event", ok, ());
+    if let Some(mut channel) = channel {
+        let r = limit_io(channel.read(&mut [0; 8])).await;
+        let ended = r == Ok(0) || matches!(&r, Err(err) if err != TIMED_OUT);
+        report.check("disconnecting ends L2CAP channels", ended, r);
+        let r = limit(peripheral.open_l2cap_channel(channel.psm(), L2capSecurity::None)).await;
+        report.check("L2CAP needs a connection", r.is_err(), r);
+    }
     let r = limit(read.read_value(CacheMode::Uncached)).await;
     report.check(
         "stale characteristic",

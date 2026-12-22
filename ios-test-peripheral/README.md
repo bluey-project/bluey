@@ -8,6 +8,8 @@ for testing Bluey against real hardware. It advertises as `BlueyTest`, with:
 - characteristics to read, write and subscribe to
 - notifications and indications that carry a counter, so lost values show up
 - a characteristic that refuses all reads and writes
+- an L2CAP channel that either echoes or sends a known pattern, and a characteristic
+  with its PSM
 
 The full layout is documented in [App.swift](BlueyPeripheral/App.swift).
 
@@ -61,6 +63,6 @@ cargo run -p bluey --example gatt-test -- --two
 ```
 
 Both exit with an error if any check fails. They have been run on macOS,
-[in Chrome](../bluey-web-test/README.md), and [on Android](../android-test-app/README.md)
-with a simulated peripheral. They have not been run on Linux or Windows yet, or with
-two devices.
+Linux, Windows, [in Chrome](../bluey-web-test/README.md), and
+[on Android](../android-test-app/README.md) with a simulated peripheral. They have not
+been run with two devices yet.

@@ -478,7 +478,7 @@ impl App {
     /// Wait for the GATT checks to finish, and fail if any of them did
     pub async fn gatt_checks(&self) -> Result<()> {
         let (failures, summary) = self
-            .wait_up_to(Duration::from_secs(140), "GATT checks", |s| {
+            .wait_up_to(Duration::from_secs(240), "GATT checks", |s| {
                 let summary = s.events.iter().find(|e| e.starts_with("checked "))?;
                 let failures: Vec<_> = s
                     .events
