@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 use std::sync::Mutex as StdMutex;
 use std::sync::RwLock as StdRwLock;
+use std::time::Duration;
 
 use super::uuid::WinrtUuid;
 use bindings::Windows::Devices::Bluetooth::Advertisement::*;
@@ -25,14 +26,14 @@ use bindings::Windows::Devices::Bluetooth::{BluetoothConnectionStatus, Bluetooth
 use bindings::Windows::Foundation::{EventRegistrationToken, IReference, TypedEventHandler};
 use bindings::Windows::Storage::Streams::{DataReader, DataWriter, IBuffer};
 use bindings::Windows::Win32::Foundation::RO_E_CLOSED;
-use windows::Guid;
+use windows::{Guid, HRESULT};
 
 use anyhow::anyhow;
 use dashmap::DashMap;
 use futures::{stream, Stream, StreamExt};
 use lazy_static::lazy_static;
 use log::{debug, error, info, trace, warn};
-use tokio::sync::{broadcast, mpsc};
+use tokio::sync::{broadcast, mpsc, watch, Mutex};
 use tokio_stream::wrappers::BroadcastStream;
 use uuid::Uuid;
 
@@ -46,7 +47,7 @@ use crate::{
     fake, uuid::BluetoothUuid, winrt, AddressType, BackendPeripheralProperty, Error, GattError,
     MacAddressType, Result,
 };
-use crate::{Address, MAC};
+use crate::{Address, State, MAC};
 use crate::{BackendEvent, CacheMode, CharacteristicHandle, PeripheralHandle, ServiceHandle};
 
 const SERVICE_DATA_16_BIT_UUID: u8 = 0x16;
@@ -150,6 +151,63 @@ struct WinrtPeripheral {
     address: u64,
     peripheral_handle: PeripheralHandle,
     inner: Arc<StdRwLock<WinrtPeripheralInner>>,
+
+    // Serializes connection attempts
+    connecting: Arc<Mutex<()>>,
+
+    // Changes for each requested disconnect, which cancels any connection attempt
+    disconnects: Arc<watch::Sender<u32>>,
+}
+
+impl WinrtPeripheral {
+    fn is_connected(&self) -> bool {
+        let inner = self.inner.read().unwrap();
+        inner.gatt_session_status == GattSessionStatus::Active && !inner.is_connecting
+    }
+}
+
+/// Closes a connection attempt unless it succeeded, including if it's dropped
+struct ConnectionAttempt<'a> {
+    session: &'a WinrtSession,
+    winrt_peripheral: &'a WinrtPeripheral,
+}
+
+impl<'a> ConnectionAttempt<'a> {
+    fn start(session: &'a WinrtSession, winrt_peripheral: &'a WinrtPeripheral) -> Self {
+        winrt_peripheral.inner.write().unwrap().is_connecting = true;
+        Self {
+            session,
+            winrt_peripheral,
+        }
+    }
+
+    fn finish(self) -> Result<()> {
+        let mut inner = self.winrt_peripheral.inner.write().unwrap();
+        if inner.gatt_session_status != GattSessionStatus::Active {
+            return Err(Error::PeripheralUnreachable);
+        }
+        inner.is_connecting = false;
+        // This is sent with the lock held so that it can't come after a disconnect
+        let _ = self
+            .session
+            .inner
+            .backend_bus
+            .send(BackendEvent::PeripheralConnected {
+                peripheral_handle: self.winrt_peripheral.peripheral_handle,
+            });
+        Ok(())
+    }
+}
+
+impl Drop for ConnectionAttempt<'_> {
+    fn drop(&mut self) {
+        let is_connecting = self.winrt_peripheral.inner.read().unwrap().is_connecting;
+        if is_connecting {
+            self.session
+                .peripheral_drop_gatt_state(self.winrt_peripheral.peripheral_handle);
+            self.winrt_peripheral.inner.write().unwrap().is_connecting = false;
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -159,6 +217,9 @@ struct WinrtPeripheralInner {
     //connection_status_handler: Option<EventRegistrationToken>,
     gatt_session: Option<GattSession>,
     gatt_session_status: GattSessionStatus,
+    // Set until a connection attempt succeeds. The session can become active and close again
+    // before then, if Windows still had an old link open.
+    is_connecting: bool,
     gatt_session_status_handler: Option<EventRegistrationToken>,
 
     // NB: we don't index services by uuid since it's possible for a device to
@@ -203,6 +264,11 @@ impl WinrtPeripheralInner {
         // Note: by de-indexing all GATT state handles then any requests that hit
         // get_service_from_handle() or get_characteristic_from_handle() will return
         // and InvalidStateReference error back to the caller...
+        //
+        // Windows stays connected while any services are open
+        for service in self.gatt_services.iter() {
+            let _ = service.Close();
+        }
         self.gatt_services.clear();
         self.gatt_characteristics.clear();
         self.gatt_descriptors.clear();
@@ -311,11 +377,14 @@ impl WinrtSession {
                         //connection_status_handler: None,
                         gatt_session: None,
                         gatt_session_status: GattSessionStatus::Closed,
+                        is_connecting: false,
                         gatt_session_status_handler: None,
                         gatt_services: DashMap::new(),
                         gatt_characteristics: DashMap::new(),
                         gatt_descriptors: DashMap::new(),
                     })),
+                    connecting: Arc::new(Mutex::new(())),
+                    disconnects: Arc::new(watch::channel(0).0),
                 };
                 self.inner
                     .peripherals_by_mac
@@ -540,6 +609,166 @@ impl WinrtSession {
         Ok(gatt_service_result)
     }
 
+    /// Creates a GATT session for a peripheral, and waits for Windows to connect to it
+    async fn open_gatt_session(&self, winrt_peripheral: &WinrtPeripheral) -> Result<()> {
+        let peripheral_handle = winrt_peripheral.peripheral_handle;
+
+        // Make sure we've got a BluetoothLEDevice for our peripheral (we don't look up
+        // a device for every peripheral discovered via advertising packets - we only
+        // need a device once an application is interested in connecting to the
+        // peripheral)
+        let device = BluetoothLEDevice::FromBluetoothAddressAsync(winrt_peripheral.address)
+            .map_err(|_| Error::PeripheralUnreachable)?
+            .await
+            .map_err(|_| Error::PeripheralUnreachable)?;
+
+        //let device = self.ensure_device_with_connection_status_handler(&winrt_peripheral).await?;
+        //let device = self.get_ble_device(&winrt_peripheral)?;
+
+        // Considering that we might not have previously enabled scanning and
+        // the peripheral might have been declared by the application based
+        // on a saved Address so this might be the first point where we learn
+        // the device's name...
+        let name = device.Name()?.to_string();
+        let backend_bus = self.inner.backend_bus.clone();
+        let _ = backend_bus.send(BackendEvent::PeripheralPropertySet {
+            peripheral_handle,
+            property: BackendPeripheralProperty::Name(name.to_string()),
+        });
+
+        let id = device.DeviceId()?;
+        let id = BluetoothDeviceId::FromId(id)?;
+        trace!("Calling GattSession::FromDeviceIdAsync()...");
+        let gatt_session = GattSession::FromDeviceIdAsync(id)?.await?;
+
+        // Start listening for GattSession state changes to know when we have connected
+        // to the Gatt Server
+        {
+            // XXX: be careful not to introduce a ref cycle here...
+            // (notably we don't pass a winrt session reference to the status handler)
+            //let backend_bus = self.inner.backend_bus.clone();
+            let peripheral_address = winrt_peripheral.address;
+            let peripheral_address_debug = MAC(peripheral_address).to_string();
+
+            // Give the handler a weak reference to the session to avoid a ref cycle...
+            let weak_session_inner = Arc::downgrade(&self.inner);
+
+            let session_status_handler = TypedEventHandler::new(
+                move |gatt_session: &Option<GattSession>,
+                      args: &Option<GattSessionStatusChangedEventArgs>| {
+                    if let Some(gatt_session) = gatt_session {
+                        if let Some(args) = args {
+                            let winrt_session_inner = weak_session_inner.upgrade();
+                            if let Some(winrt_session_inner) = winrt_session_inner {
+                                let winrt_session = WinrtSession::wrap_inner(winrt_session_inner);
+
+                                match args.Status() {
+                                    Ok(status) => {
+                                        if let Err(err) = winrt_session
+                                            .on_session_status_change(status, peripheral_handle)
+                                        {
+                                            log::error!("Error while handling connection status change callback: {:?}", err);
+                                        }
+                                    }
+                                    Err(err) => {
+                                        log::error!("Failure while querying bluetooth connection status: {:?}: handle={:?}/{}",
+                                            err, peripheral_handle, &peripheral_address_debug);
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    Ok(())
+                },
+            );
+
+            {
+                let mut winrt_peripheral_guard = winrt_peripheral.inner.write().unwrap();
+                winrt_peripheral_guard.gatt_session_status_handler = Some(
+                    gatt_session
+                        .SessionStatusChanged(session_status_handler)
+                        .map_err(|_| {
+                            Error::Other(anyhow!("Could not add gatt session status handler"))
+                        })?,
+                );
+                winrt_peripheral_guard.ble_device = Some(device.clone());
+
+                winrt_peripheral_guard.gatt_session = Some(gatt_session.clone());
+                winrt_peripheral_guard.gatt_session_status = GattSessionStatus::Closed;
+            }
+
+            let initial_status = gatt_session.SessionStatus()?;
+            trace!("Created GattSession: Initial State = {:?}", initial_status);
+            self.on_session_status_change(initial_status, peripheral_handle)?;
+        }
+
+        gatt_session.SetMaintainConnection(true)?;
+
+        // Windows doesn't have an API for connecting. `SetMaintainConnection` does connect
+        // eventually, but it can take more than 10 seconds. Asking the device for its services,
+        // instead of using the system's cache, makes Windows connect straight away.
+        let services = self
+            .get_gatt_services(&device, BluetoothCacheMode::Uncached)
+            .await?;
+        for service in services.Services()? {
+            let _ = service.Close();
+        }
+
+        // The handler might not have been called yet
+        self.on_session_status_change(gatt_session.SessionStatus()?, peripheral_handle)
+    }
+
+    /// Asks the peripheral to stop sending notifications before disconnecting.
+    ///
+    /// Windows can keep the link open for more than 10 seconds after everything has been closed.
+    /// Until then the peripheral would keep sending notifications, and it would still be subscribed
+    /// after reconnecting.
+    async fn cancel_subscriptions(&self, winrt_peripheral: &WinrtPeripheral) {
+        let subscribed: Vec<_> = {
+            let guard = winrt_peripheral.inner.read().unwrap();
+            let characteristics = guard.gatt_characteristics.iter();
+            characteristics
+                .filter(|characteristic| characteristic.notifications_handler.is_some())
+                .map(|characteristic| characteristic.gatt_characteristic.clone())
+                .collect()
+        };
+        let requests = subscribed.iter().map(|gatt_characteristic| {
+            self.write_client_configuration(
+                winrt_peripheral.peripheral_handle,
+                gatt_characteristic,
+                GattClientCharacteristicConfigurationDescriptorValue::None,
+            )
+        });
+        // The peripheral might be out of range
+        let requests = futures::future::join_all(requests);
+        match tokio::time::timeout(Duration::from_secs(2), requests).await {
+            Ok(results) => {
+                for err in results.into_iter().filter_map(Result::err) {
+                    debug!("Ignoring error while cancelling subscription: {err:?}");
+                }
+            }
+            Err(_) => debug!("Timed out while cancelling subscriptions"),
+        }
+    }
+
+    /// Closes the connection, and tells the frontend if there was one. Closing the session means
+    /// there won't be a callback for it.
+    fn close_connection(&self, winrt_peripheral: &WinrtPeripheral) {
+        let peripheral_handle = winrt_peripheral.peripheral_handle;
+        let was_connected = winrt_peripheral.is_connected();
+        self.peripheral_drop_gatt_state(peripheral_handle);
+        if was_connected {
+            let _ = self
+                .inner
+                .backend_bus
+                .send(BackendEvent::PeripheralDisconnected {
+                    peripheral_handle,
+                    error: None,
+                });
+        }
+    }
+
     fn notify_disconnect(&self, peripheral_handle: PeripheralHandle) {
         trace!("notify_disconnect");
 
@@ -589,7 +818,12 @@ impl WinrtSession {
         &self, status: GattSessionStatus, peripheral_handle: PeripheralHandle,
     ) -> Result<()> {
         let winrt_peripheral = self.winrt_peripheral_from_handle(peripheral_handle)?;
-        let prev_status = winrt_peripheral.inner.write().unwrap().gatt_session_status;
+        // Update this first, since the handler can run at the same time as `open_gatt_session`
+        let (prev_status, is_connecting) = {
+            let mut inner = winrt_peripheral.inner.write().unwrap();
+            let prev_status = std::mem::replace(&mut inner.gatt_session_status, status);
+            (prev_status, inner.is_connecting)
+        };
 
         trace!(
             "GattSessionStatusChanged: {:?} (prev status = {:?}",
@@ -599,6 +833,10 @@ impl WinrtSession {
         // Can get redundant notifications
         if status == prev_status {
             debug!("Ignoring GattSessionStatusChanged (unchanged)");
+            return Ok(());
+        }
+        // `ConnectionAttempt` checks the status once it's done
+        if is_connecting {
             return Ok(());
         }
 
@@ -635,9 +873,6 @@ impl WinrtSession {
                 );
             }
         }
-
-        let mut guard = winrt_peripheral.inner.write().unwrap();
-        guard.gatt_session_status = status;
 
         Ok(())
     }
@@ -1027,168 +1262,39 @@ impl BackendSession for WinrtSession {
     }
 
     async fn peripheral_connect(&self, peripheral_handle: PeripheralHandle) -> Result<()> {
-        let winrt_peripheral = self.winrt_peripheral_from_handle(peripheral_handle)?;
-
         trace!("peripheral_connect");
+        let winrt_peripheral = self.winrt_peripheral_from_handle(peripheral_handle)?;
+        let mut disconnects = winrt_peripheral.disconnects.subscribe();
+        let cancelled = || Error::Other(anyhow!("Connection request was cancelled"));
 
-        // Make sure we've got a BluetoothLEDevice for our peripheral (we don't look up
-        // a device for every peripheral discovered via advertising packets - we only
-        // need a device once an application is interested in connecting to the
-        // peripheral)
-        let device = BluetoothLEDevice::FromBluetoothAddressAsync(winrt_peripheral.address)
-            .map_err(|_| Error::PeripheralUnreachable)?
-            .await
-            .map_err(|_| Error::PeripheralUnreachable)?;
-
-        //let device = self.ensure_device_with_connection_status_handler(&winrt_peripheral).await?;
-        //let device = self.get_ble_device(&winrt_peripheral)?;
-
-        // Considering that we might not have previously enabled scanning and
-        // the peripheral might have been declared by the application based
-        // on a saved Address so this might be the first point where we learn
-        // the device's name...
-        let name = device.Name()?.to_string();
-        let backend_bus = self.inner.backend_bus.clone();
-        let _ = backend_bus.send(BackendEvent::PeripheralPropertySet {
-            peripheral_handle,
-            property: BackendPeripheralProperty::Name(name.to_string()),
-        });
-
-        let id = device.DeviceId()?;
-        let id = BluetoothDeviceId::FromId(id)?;
-        trace!("Calling GattSession::FromDeviceIdAsync()...");
-        let gatt_session = GattSession::FromDeviceIdAsync(id)?.await?;
-
-        // Start listening for GattSession state changes to know when we have connected
-        // to the Gatt Server
-        {
-            // XXX: be careful not to introduce a ref cycle here...
-            // (notably we don't pass a winrt session reference to the status handler)
-            //let backend_bus = self.inner.backend_bus.clone();
-            let peripheral_address = winrt_peripheral.address;
-            let peripheral_address_debug = MAC(peripheral_address).to_string();
-
-            // Give the handler a weak reference to the session to avoid a ref cycle...
-            let weak_session_inner = Arc::downgrade(&self.inner);
-
-            let session_status_handler = TypedEventHandler::new(
-                move |gatt_session: &Option<GattSession>,
-                      args: &Option<GattSessionStatusChangedEventArgs>| {
-                    if let Some(gatt_session) = gatt_session {
-                        if let Some(args) = args {
-                            let winrt_session_inner = weak_session_inner.upgrade();
-                            if let Some(winrt_session_inner) = winrt_session_inner {
-                                let winrt_session = WinrtSession::wrap_inner(winrt_session_inner);
-
-                                match args.Status() {
-                                    Ok(status) => {
-                                        if let Err(err) = winrt_session
-                                            .on_session_status_change(status, peripheral_handle)
-                                        {
-                                            log::error!("Error while handling connection status change callback: {:?}", err);
-                                        }
-                                    }
-                                    Err(err) => {
-                                        log::error!("Failure while querying bluetooth connection status: {:?}: handle={:?}/{}",
-                                            err, peripheral_handle, &peripheral_address_debug);
-                                    }
-                                }
-                            }
-                        }
-                    }
-
-                    Ok(())
-                },
-            );
-
-            {
-                let mut winrt_peripheral_guard = winrt_peripheral.inner.write().unwrap();
-                winrt_peripheral_guard.gatt_session_status_handler = Some(
-                    gatt_session
-                        .SessionStatusChanged(session_status_handler)
-                        .map_err(|_| {
-                            Error::Other(anyhow!("Could not add gatt session status handler"))
-                        })?,
-                );
-                winrt_peripheral_guard.ble_device = Some(device.clone());
-
-                winrt_peripheral_guard.gatt_session = Some(gatt_session.clone());
-                winrt_peripheral_guard.gatt_session_status = GattSessionStatus::Closed;
-            }
-
-            let initial_status = gatt_session.SessionStatus()?;
-            trace!("Created GattSession: Initial State = {:?}", initial_status);
-            self.on_session_status_change(initial_status, peripheral_handle);
+        // Overlapping attempts wait for the first one
+        let _guard = tokio::select! {
+            guard = winrt_peripheral.connecting.lock() => guard,
+            _ = disconnects.changed() => return Err(cancelled()),
+        };
+        if winrt_peripheral.is_connected() {
+            return Ok(());
         }
 
-        gatt_session.SetMaintainConnection(true)?;
-
-        //let io_bus_tx = self.ensure_peripheral_watcher_and_connect_task(peripheral_handle).await?;
-
-        // XXX: We used to initiate a connection by requesting gatt services
-        // (which would implicitly need to connect internally) but we now
-        // rely on `gatt_session.SetMaintainConnection(true)` which doesn't
-        // block us indefinitely waiting for a connection.
-        //
-        // Windows doesn't actually expose a connection-oriented API so to
-        // 'connect' we just have to perform an action that we know requires
-        // a connection. By default winrt queries for gatt services and
-        // characteristics etc happen via a system cache which can avoid needing
-        // to actually connect to the device. By explicitly bypassing the cache
-        // we know the system will have to really connect to the device...
-        //
-        // XXX: this is actually liable to wait until we have really connected
-        // to the device, incase this is our first connection and we haven't
-        // yet been able to call `session.SetMaintainConnection(true)`. This
-        // backend API is only support to _initiate_ a connection request and
-        // isn't expected to wait indefinitely for the connection to happen.
-        //let services_result = self.get_gatt_services(&device, BluetoothCacheMode::Uncached)
-        //    .await?;
-
-        // For consistency with the Android autoconnect = true behaviour and
-        // the auto connect behaviour with Core Bluetooth we also want to
-        // ensure that if we disconnect from the peripheral then we should
-        // try to automatically reconnect...
-        //
-        // Note: since we have a chicken/egg requirement to make a connection
-        // before we can configure the autoconnect = true then this is most
-        // similar to first connecting with autoconnect = false on Android
-        // and then automatically connecting with autoconnect = true after
-        // the first disconnect.
-        //
-        // Emulating Core Bluetooth behaviour for potentially better consistency
-        // would require us to run get_gatt_services() in a loop here until
-        // we succeed.
-
-        /*
-        let services = services_result.Services()?;
-        if let Some(first_service) = services.into_iter().next() {
-            let session = first_service.Session()?;
-        } else {
-            // On Windows afik we need access to a Service to get a GattSession
-            // so if there was somehow a device that had no services, (and
-            // get_gatt_services() didn't already treat that as an error) then we
-            // wouldn't be able to configure the session to autoconnect.
-            error!("Can't ask OS to maintain bluetooth connection to device with no services.");
+        let attempt = ConnectionAttempt::start(self, &winrt_peripheral);
+        tokio::select! {
+            result = self.open_gatt_session(&winrt_peripheral) => result?,
+            _ = disconnects.changed() => return Err(cancelled()),
         }
-        */
-
-        Ok(())
+        attempt.finish()
     }
 
     async fn peripheral_disconnect(&self, peripheral_handle: PeripheralHandle) -> Result<()> {
-        self.peripheral_drop_gatt_state(peripheral_handle);
-
-        // Since we've closed the session then we won't get any callback for the peripheral
-        // disconnecting, so we just optimistically inform the frontend that the
-        // peripheral is disconnected
-        let _ = self
-            .inner
-            .backend_bus
-            .send(BackendEvent::PeripheralDisconnected {
-                peripheral_handle,
-                error: None,
-            });
+        let winrt_peripheral = self.winrt_peripheral_from_handle(peripheral_handle)?;
+        // Cancel any connection attempt that's in progress
+        winrt_peripheral
+            .disconnects
+            .send_modify(|count| *count += 1);
+        let _guard = winrt_peripheral.connecting.lock().await;
+        if winrt_peripheral.is_connected() {
+            self.cancel_subscriptions(&winrt_peripheral).await;
+        }
+        self.close_connection(&winrt_peripheral);
         Ok(())
     }
 
@@ -1632,11 +1738,17 @@ impl BackendSession for WinrtSession {
     }
 }
 
+/// `ERROR_DEVICE_NOT_AVAILABLE`, which is what Windows returns if Bluetooth is switched off
+const BLUETOOTH_DISABLED: HRESULT = HRESULT(0x800710DF);
+
 impl From<windows::Error> for Error {
     fn from(err: windows::Error) -> Error {
         // Objects for a peripheral are closed when it disconnects
         if err.code() == RO_E_CLOSED {
             return Error::PeripheralUnreachable;
+        }
+        if err.code() == BLUETOOTH_DISABLED {
+            return Error::Unavailable(State::Disabled);
         }
         Error::Other(anyhow!(err))
     }
