@@ -292,7 +292,12 @@ async fn check_descriptor(
     match descriptors.iter().find(|d| d.uuid().ok() == Some(uuid)) {
         Some(descriptor) => {
             let r = limit(descriptor.read_value(CacheMode::Uncached)).await;
-            report.check(name, r.as_deref() == Ok(expected), r);
+            // iOS ends strings with a zero, which CoreBluetooth hides
+            let matches = r.as_deref().is_ok_and(|value| {
+                value == expected
+                    || uuid == USER_DESCRIPTION && value.strip_suffix(&[0]) == Some(expected)
+            });
+            report.check(name, matches, r);
         }
         None => report.check(name, false, "descriptor not found"),
     }
