@@ -554,6 +554,11 @@ pub async fn event_bridge_task(
                     error
                 );
 
+                // The caller has already been given the error and there's no value to report
+                if error.is_some() {
+                    continue;
+                }
+
                 // Look up peripheral handle by identifier
                 if let Some(&peripheral_handle) = peripherals_by_identifier.get(&identifier) {
                     let service_handle = service_handle_for(&identifier, service_uuid);

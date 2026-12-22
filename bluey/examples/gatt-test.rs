@@ -138,7 +138,10 @@ mod gatt_test {
         Ok(found)
     }
 
-    async fn test_values(report: &mut Report, characteristics: &[Characteristic]) {
+    async fn test_values(
+        report: &mut Report, events: &mut (impl Stream<Item = Event> + Unpin),
+        characteristics: &[Characteristic],
+    ) {
         let read = find(characteristics, READ);
         let echo = find(characteristics, ECHO);
         let refused = find(characteristics, REFUSED);
@@ -167,12 +170,23 @@ mod gatt_test {
             (w, r),
         );
 
+        drain(events).await;
         let r = limit(refused.read_value(CacheMode::Uncached)).await;
         report.check(
             "refused read",
             matches!(&r, Err(err) if err.contains("ReadNotPermitted")),
             r,
         );
+        let notified = timeout(Duration::from_millis(500), async {
+            while let Some(event) = events.next().await {
+                if matches!(event, Event::ServiceGattCharacteristicValueNotify { .. }) {
+                    break;
+                }
+            }
+        })
+        .await
+        .is_ok();
+        report.check("refused read doesn't report a value", !notified, ());
         let r = limit(refused.write_value(WriteType::WithResponse, b"x")).await;
         report.check(
             "refused write",
@@ -434,7 +448,7 @@ mod gatt_test {
             return;
         }
 
-        test_values(report, &characteristics).await;
+        test_values(report, &mut events, &characteristics).await;
         test_notifications(report, &mut events, &characteristics).await;
         test_descriptors(report, &characteristics).await;
         test_overlapping_requests(report, peripheral, &service, &characteristics).await;
