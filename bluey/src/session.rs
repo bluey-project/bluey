@@ -92,6 +92,45 @@ async fn session_eq() {
     assert_eq!(session0, session0.clone());
 }
 
+#[cfg(not(any(target_os = "android", target_arch = "wasm32")))]
+#[tokio::test]
+async fn address_type_changes() {
+    let session = SessionConfig::new()
+        .set_backend(Backend::Fake)
+        .start()
+        .await
+        .unwrap();
+    let handle = PeripheralHandle(1);
+    let set = |property| {
+        session
+            .on_peripheral_property_set(handle, property)
+            .unwrap()
+    };
+    set(BackendPeripheralProperty::Address(Address::MAC(MAC(1))));
+    set(BackendPeripheralProperty::Name("test".to_string()));
+    let peripheral = session.get_application_peripheral(handle);
+    assert_eq!(peripheral.address_type(), None);
+
+    let mut events = session.event_bus.subscribe();
+    set(BackendPeripheralProperty::AddressType(
+        AddressType::RandomMAC,
+    ));
+    assert_eq!(peripheral.address_type(), Some(MacAddressType::Random));
+    assert!(matches!(
+        events.try_recv(),
+        Ok(Event::PeripheralPropertyChanged {
+            property_id: PeripheralPropertyId::AddressType,
+            ..
+        })
+    ));
+
+    // Backends may repeat the type for every advertisement
+    set(BackendPeripheralProperty::AddressType(
+        AddressType::RandomMAC,
+    ));
+    assert!(events.try_recv().is_err());
+}
+
 // public for the sake of implementing Deref for ergonomics but since
 // no members are public and there's not public API for SessionInner
 // we don't really leak anything
@@ -1017,7 +1056,7 @@ impl Session {
                     AddressType::String => None,
                 };
 
-                let changed = state_guard.address_type == new_mac_address_type;
+                let changed = state_guard.address_type != new_mac_address_type;
                 if changed {
                     state_guard.address_type = new_mac_address_type;
                     changed_prop = Some(PeripheralPropertyId::AddressType);

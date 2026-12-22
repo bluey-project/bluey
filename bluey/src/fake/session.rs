@@ -68,7 +68,7 @@ impl BackendSession for FakeSession {
         todo!();
     }
     fn peripheral_drop_gatt_state(&self, peripheral_handle: PeripheralHandle) {
-        todo!();
+        // There's no GATT state to drop
     }
 
     async fn peripheral_read_rssi(&self, peripheral_handle: PeripheralHandle) -> Result<i16> {
