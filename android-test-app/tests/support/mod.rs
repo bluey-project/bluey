@@ -463,6 +463,18 @@ impl App {
         self.occurrences(expected, 1).await
     }
 
+    /// Check that no event so far starts with `prefix`
+    pub async fn no_event(&self, prefix: &str) -> Result<()> {
+        let found = self
+            .wait_for("events", |s| {
+                let found = s.events.iter().find(|e| e.starts_with(prefix));
+                Some(found.map(|e| e.to_string()))
+            })
+            .await?;
+        ensure!(found.is_none(), "Unexpected event: {found:?}");
+        Ok(())
+    }
+
     /// Wait for the GATT checks to finish, and fail if any of them did
     pub async fn gatt_checks(&self) -> Result<()> {
         let (failures, summary) = self

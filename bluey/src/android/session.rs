@@ -31,7 +31,7 @@ use super::{
 use crate::characteristic::{CharacteristicProperties, WriteType};
 use crate::session::{AndroidConfig, BackendSession, Filter, SessionConfig};
 use crate::{try_u64_from_mac48_str, DescriptorHandle, GattError};
-use crate::{Address, AndroidPermission, MAC};
+use crate::{Address, AddressType, AndroidPermission, MAC};
 use crate::{BackendEvent, CacheMode, CharacteristicHandle, PeripheralHandle, ServiceHandle};
 use crate::{BackendPeripheralProperty, Error, Result};
 
@@ -70,6 +70,20 @@ fn optional_bytes(env: &mut Env, value: JByteArray) -> Result<Vec<u8>> {
         return Ok(vec![]);
     }
     env.convert_byte_array(value).catch(env)
+}
+
+/// `ScanResult.TX_POWER_NOT_PRESENT`
+const TX_POWER_NOT_PRESENT: jint = 127;
+
+/// Converts from a `BluetoothDevice.ADDRESS_TYPE_` constant
+///
+/// Android only reports the type since Android 15, and it might still be unknown
+fn address_type_from_android(address_type: jint) -> Option<AddressType> {
+    match address_type {
+        0 => Some(AddressType::PublicMAC),
+        1 => Some(AddressType::RandomMAC),
+        _ => None,
+    }
 }
 
 fn optional_string(value: JString) -> Option<String> {
@@ -518,6 +532,8 @@ impl BleSessionNativeInterface for BleSessionAPI {
     ) -> jni::errors::Result<()> {
         debug!("Notify companion device, handle = {:?}", session_handle);
         if let Some(session) = AndroidSession::from_handle(session_handle) {
+            // Android doesn't keep track of the address type of the devices in its picker, and
+            // reports that random addresses are public, so that isn't passed on here
             let event = match session
                 .declare_peripheral(Address::String(address.to_string()), name.to_string())
             {
@@ -802,10 +818,22 @@ impl AndroidSession {
             .jsession
             .scan_result_get_tx_power_level(env, scan_result)
             .catch(env)?;
-        let _ = self.backend_bus.send(BackendEvent::PeripheralPropertySet {
-            peripheral_handle,
-            property: BackendPeripheralProperty::TxPower(tx_power as i16),
-        });
+        if tx_power != TX_POWER_NOT_PRESENT {
+            let _ = self.backend_bus.send(BackendEvent::PeripheralPropertySet {
+                peripheral_handle,
+                property: BackendPeripheralProperty::TxPower(tx_power as i16),
+            });
+        }
+        let address_type = self
+            .jsession
+            .scan_result_get_address_type(env, scan_result)
+            .catch(env)?;
+        if let Some(address_type) = address_type_from_android(address_type) {
+            let _ = self.backend_bus.send(BackendEvent::PeripheralPropertySet {
+                peripheral_handle,
+                property: BackendPeripheralProperty::AddressType(address_type),
+            });
+        }
         let rssi = self
             .jsession
             .scan_result_get_rssi(env, scan_result)
@@ -840,6 +868,31 @@ impl AndroidSession {
                     property: BackendPeripheralProperty::ServiceIds(service_uuids),
                 });
             }
+        }
+
+        let n_service_data = self
+            .jsession
+            .scan_result_get_service_data_count(env, scan_result)
+            .catch(env)?;
+        let mut service_data = HashMap::new();
+        for i in 0..n_service_data {
+            let uuid = self
+                .jsession
+                .scan_result_get_nth_service_data_uuid(env, scan_result, i)
+                .catch(env)?;
+            let data = self
+                .jsession
+                .scan_result_get_service_data(env, scan_result, &uuid)
+                .catch(env)?;
+            if let (Ok(uuid), false) = (Uuid::parse_str(&uuid.to_string()), data.is_null()) {
+                service_data.insert(uuid, env.convert_byte_array(&data).catch(env)?);
+            }
+        }
+        if !service_data.is_empty() {
+            let _ = self.backend_bus.send(BackendEvent::PeripheralPropertySet {
+                peripheral_handle,
+                property: BackendPeripheralProperty::ServiceData(service_data),
+            });
         }
 
         let n = self

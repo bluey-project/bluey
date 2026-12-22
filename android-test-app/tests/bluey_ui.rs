@@ -58,6 +58,7 @@ async fn activity_restarts() -> Result<()> {
 }
 
 const ADDRESS: &str = "F0:12:34:56:78:9A";
+const GATT_TEST_ADDRESS: &str = "F0:12:34:56:78:9B";
 const BATTERY: &str = "0000180f-0000-1000-8000-00805f9b34fb";
 const BATTERY_LEVEL: &str = "00002a19-0000-1000-8000-00805f9b34fb";
 const HEART_RATE: &str = "0000180d-0000-1000-8000-00805f9b34fb";
@@ -184,6 +185,9 @@ async fn bumble_companion() -> Result<()> {
             app.occurrences("selection-requested", 2).await?;
             app.choose_companion(Some("Bluey HRM")).await?;
             app.event(&format!("selected {ADDRESS}")).await?;
+            // Android's picker reports the wrong type
+            app.no_event(&format!("property {ADDRESS} AddressType"))
+                .await?;
             app.control(&format!("connect:{ADDRESS}")).await?;
             app.screenshot("selected").await?;
             connect(app).await?;
@@ -222,9 +226,35 @@ async fn bumble_scan_without_location() -> Result<()> {
                 app.tap("scan").await?;
                 app.event("started").await?;
                 app.event(&format!("found {ADDRESS}")).await?;
+                app.event(&format!("property {ADDRESS} TxPower Some(-8)"))
+                    .await?;
+                app.event(&format!(
+                    "property {ADDRESS} ServiceData Some({{{BATTERY}: [87]}})"
+                ))
+                .await?;
+                // Android only reports this since Android 15 (API 35)
+                app.event(&format!("property {ADDRESS} AddressType Some(Random)"))
+                    .await?;
                 app.screenshot("found").await?;
                 app.tap("stop").await?;
                 app.event("stopped").await
+            })
+            .await?;
+            // This one doesn't advertise its Tx power or any service data
+            with_peripheral("gatt_test.py", app, async |app| {
+                app.tap("scan").await?;
+                app.occurrences("started", 2).await?;
+                app.event(&format!(
+                    "property {GATT_TEST_ADDRESS} AddressType Some(Random)"
+                ))
+                .await?;
+                app.tap("stop").await?;
+                app.occurrences("stopped", 2).await?;
+                for property in ["TxPower", "ServiceData"] {
+                    app.no_event(&format!("property {GATT_TEST_ADDRESS} {property}"))
+                        .await?;
+                }
+                Ok(())
             })
             .await?;
             app.verify_grants(true, false).await

@@ -452,9 +452,36 @@ public class BleSession /*implements Closeable*/ {
         return resultUuids.get(index).toString();
     }
 
-    //@RequiresApi(api = Build.VERSION_CODES.O)
+    public int scanResultGetServiceDataCount(ScanResult result) {
+        Map<ParcelUuid, byte[]> data = result.getScanRecord().getServiceData();
+        return data != null ? data.size() : 0;
+    }
+
+    public String scanResultGetNthServiceDataUuid(ScanResult result, int index) {
+        Map<ParcelUuid, byte[]> data = result.getScanRecord().getServiceData();
+        return new ArrayList<>(data.keySet()).get(index).toString();
+    }
+
+    public byte[] scanResultGetServiceData(ScanResult result, String uuid) {
+        return result.getScanRecord().getServiceData(ParcelUuid.fromString(uuid));
+    }
+
+    // Returns ScanResult.TX_POWER_NOT_PRESENT if the device doesn't advertise it
     public int scanResultGetTxPowerLevel(ScanResult result) {
+        int level = result.getScanRecord().getTxPowerLevel();
+        if (level != Integer.MIN_VALUE) {
+            return level;
+        }
+        // Extended advertisements can have it outside of the advertising data
         return result.getTxPower();
+    }
+
+    // Returns one of the BluetoothDevice.ADDRESS_TYPE_ constants
+    public int scanResultGetAddressType(ScanResult result) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.VANILLA_ICE_CREAM) {
+            return BluetoothDevice.ADDRESS_TYPE_UNKNOWN;
+        }
+        return result.getDevice().getAddressType();
     }
 
     public int scanResultGetRssi(ScanResult result) {

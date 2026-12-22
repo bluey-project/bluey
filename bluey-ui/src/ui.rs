@@ -1400,12 +1400,35 @@ impl State {
                 ref peripheral,
                 property_id,
                 ..
-            }) => match &self.selected_peripheral {
-                Some(selected) if selected == peripheral => {
-                    self.update_selected_peripheral_property(peripheral, property_id);
+            }) => {
+                #[cfg(feature = "android-test")]
+                {
+                    let value = match property_id {
+                        bluey::PeripheralPropertyId::AddressType => {
+                            format!("{:?}", peripheral.address_type())
+                        }
+                        bluey::PeripheralPropertyId::TxPower => {
+                            format!("{:?}", peripheral.tx_power())
+                        }
+                        bluey::PeripheralPropertyId::ServiceData => {
+                            format!("{:?}", peripheral.all_service_data())
+                        }
+                        _ => String::new(),
+                    };
+                    if !value.is_empty() {
+                        info!(
+                            "BLUEY_TEST property {} {property_id:?} {value}",
+                            peripheral.address()
+                        );
+                    }
                 }
-                _ => {}
-            },
+                match &self.selected_peripheral {
+                    Some(selected) if selected == peripheral => {
+                        self.update_selected_peripheral_property(peripheral, property_id);
+                    }
+                    _ => {}
+                }
+            }
             Event::Ble(bluey::Event::PeripheralSelectionCancelled) => {
                 self.state = BleState::Idle;
                 #[cfg(feature = "android-test")]

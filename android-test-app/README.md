@@ -77,7 +77,9 @@ cargo test -p android-test-app permissions_revoked -- --ignored --nocapture
   other system images.
 - `bumble_scan_without_location` denies scan access on a fresh install,
   checks the rationale flag, retries and grants scan access. It verifies
-  that the monitor appears without connect or location permissions.
+  that the monitor appears without connect or location permissions. It also
+  checks the Tx power, service data and address type found by the scan. The
+  address type needs an image with Android 15 or newer.
 - `permissions_connect_denied` refuses connection access twice, checks the
   change in Android's rationale flag and captures the settings guidance.
 - `permissions_revoked` revokes scan access and relaunches the app. It then

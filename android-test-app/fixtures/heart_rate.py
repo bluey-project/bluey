@@ -49,9 +49,11 @@ async def main():
         )
 
         await device.power_on()
-        # LE flags, complete 16-bit UUID list (Heart Rate, Battery), local name.
+        # LE flags, complete 16-bit UUID list (Heart Rate, Battery), Tx power of
+        # -8 dBm, Battery service data (87), local name.
         await device.start_advertising(
-            advertising_data=bytes.fromhex("02010605030d180f180a09") + b"Bluey HRM",
+            advertising_data=bytes.fromhex("02010605030d180f18020af804160f18570a09")
+            + b"Bluey HRM",
             auto_restart=False,
         )
         # The runner keeps stdin open for the lifetime of the fixture. EOF also
