@@ -4,9 +4,9 @@
 
 Bluey is a cross-platform Rust API for accessing Bluetooth Low Energy devices.
 
-Bluey supports scanning and connecting to GATT services and currently supports
-Windows and Android (with the plan to support macOS, iOS, Linux and Web Bluetooth
-too).
+Bluey supports discovering and connecting to peripherals and accessing their GATT
+services on Windows, macOS, iOS, Linux, Android and the Web. See
+[Supported platforms](#supported-platforms) for what's available on each one.
 
 The general design mirrors Core Bluetooth in many ways, with an event stream
 instead of delegate callbacks.
@@ -28,22 +28,98 @@ values.
 
 ![Screenshot of Bluey-UI showing heart rate monitor](https://github.com/bluey-project/bluey/blob/main/bluey-ui/docs/images/bluey_ui_hrm.png)
 
+# Supported platforms
+
+| Platform | Backend | Requirements |
+|---|---|---|
+| Windows | WinRT | |
+| macOS / iOS | Core Bluetooth | Apps need an `NSBluetoothAlwaysUsageDescription` in their `Info.plist`. The iOS simulator doesn't support Bluetooth. |
+| Linux | BlueZ, over D-Bus | A running `bluetoothd`. Building needs `pkg-config` and the D-Bus development files. |
+| Android | Android Bluetooth API, via JNI | Android 12 (API 31) or newer, Bluey's Java classes (in `bluey/src/java`) and [permissions](#android-permissions). |
+| Web | Web Bluetooth | A browser with [Web Bluetooth](https://developer.mozilla.org/en-US/docs/Web/API/Web_Bluetooth_API#browser_compatibility), such as Chrome or Edge, and a secure (HTTPS or localhost) page. Build with `RUSTFLAGS=--cfg=web_sys_unstable_apis`. |
+
 # Features
 
-## Scanner State
+✅ supported, ❌ not supported
 
-This is the state that can be discovered while scanning for peripherals (without connecting):
+## Finding and connecting to peripherals
 
-| State | Windows | Android |
-|-------|---------|---------|
-| Address | ✓ | ✓ |
-| Address Type | ✓ | ✓ |
-| Name | ✓ | ✓ |
-| Tx Power | ✓ | ✓ |
-| RSSI | ✓ | ✓ |
-| Service Uuids | ✓ | ✓ |
-| Service Data | ✓ |   |
-| Manufacturer Data | ✓ | ✓ |
+| Feature | Windows | macOS / iOS | Linux | Android | Web |
+|---|:---:|:---:|:---:|:---:|:---:|
+| Scan for peripherals | ✅ | ✅ | ✅ | ✅ | ❌ |
+| Filter by advertised service | ✅ | ✅ | ✅ | ✅ | ✅<sup>1</sup> |
+| Choose a peripheral with a system picker | ❌ | ❌ | ❌ | ✅<sup>2</sup> | ✅ |
+| Connect to a saved address without scanning | ✅ | ❌ | ✅ | ✅ | ❌ |
+| Connect and disconnect | ✅ | ✅ | ✅ | ✅ | ✅ |
+| Read the RSSI on request | ❌ | ✅ | ✅<sup>3</sup> | ✅ | ❌ |
+| Request Bluetooth permissions | ❌ | ❌ | ❌ | ✅ | ❌ |
+
+1. The filter applies to the browser's picker. A page can only access services that
+   were named with `Filter::add_service()` or `Filter::add_optional_service()`.
+2. Uses the Companion Device Manager, on devices that have it. The picker ignores
+   the service filter.
+3. BlueZ only knows the RSSI of devices it has recently seen advertising, which
+   usually excludes connected devices.
+
+Use `Session::supports_scanning()`, `supports_select_peripheral()` and
+`supports_declare_peripheral()` to check at runtime whether scanning, the picker and
+connecting to a saved address are available. Requests that a platform doesn't
+support return `Error::Unsupported`.
+
+## Peripheral properties
+
+| Property | Windows | macOS / iOS | Linux | Android | Web |
+|---|:---:|:---:|:---:|:---:|:---:|
+| Address | MAC | UUID | MAC | MAC | ID |
+| Address type (public or random) | ✅ | ❌ | ❌ | ✅<sup>1</sup> | ❌ |
+| Name | ✅ | ✅ | ✅ | ✅ | ✅ |
+| Tx power | ✅ | ✅ | ✅ | ✅ | ❌ |
+| RSSI | ✅ | ✅ | ✅ | ✅ | ❌ |
+| Advertised service UUIDs | ✅ | ✅ | ✅ | ✅ | ❌ |
+| Service data | ✅ | ✅ | ✅ | ✅ | ❌ |
+| Manufacturer data | ✅ | ✅ | ✅ | ✅ | ❌ |
+
+1. Needs Android 15 (API 35) or newer, and is only known for peripherals found by
+   scanning, not ones chosen with the system picker.
+
+Apart from the address and name, most of these come from advertisements, so they're
+only available if the peripheral sends them.
+
+Core Bluetooth and browsers don't reveal the MAC address of a peripheral. They
+provide an identifier instead, which has no meaning on other machines.
+
+## GATT
+
+| Feature | Windows | macOS / iOS | Linux | Android | Web |
+|---|:---:|:---:|:---:|:---:|:---:|
+| Discover services | ✅ | ✅ | ✅ | ✅ | ✅ |
+| Discover included services | ✅ | ✅ | ✅ | ✅ | ❌ |
+| Discover characteristics | ✅ | ✅ | ✅ | ✅ | ✅ |
+| Read characteristics | ✅ | ✅ | ✅ | ✅ | ✅ |
+| Write characteristics, with or without a response | ✅ | ✅ | ✅ | ✅ | ✅ |
+| Subscribe to notifications and indications | ✅ | ✅ | ✅ | ✅ | ✅ |
+| Discover descriptors | ✅ | ✅ | ✅ | ✅ | ✅ |
+| Read descriptors | ✅ | ✅ | ✅ | ✅ | ✅ |
+| Write descriptors | ✅ | ✅ | ✅ | ✅ | ✅ |
+
+Web Bluetooth specifies how to discover included services, but browsers don't implement
+it yet. Bluey doesn't report an error for this, but never finds any.
+
+_Note: Bluey also supports there being multiple instances of a service or characteristic that may
+have the same Uuid, differentiated by their underlying AT handle. Where possible Bluey will also
+preserve the on-device ordering of services and characteristics._
+
+## Limitations
+
+The API currently only supports central mode (i.e. connecting to peripherals, not
+advertising peripherals)
+
+It would be good to support peripheral mode in the future as a potential means to
+help test the library via fake peripherals.
+
+There's no API for pairing, which is left to the operating system.
+
+There's currently no support for L2CAP sockets.
 
 ## Android permissions
 
@@ -136,66 +212,6 @@ and forward **all** chooser activity results to
 with a null intent. See [Bluey-UI's activity](bluey-ui/app/src/main/java/io/github/bluey_project/blueyui/MainActivity.java).
 
 
-## GATT Features
-
-|Feature| Windows | Android |
-|-------|---------|---------|
-| Discover Services | ✓ | ✓ |
-| ┗ Discover Service Includes | ✓ | ✓ |
-| ┗ Discover Characteristics | ✓ | ✓ |
-|   ┗ Read Characteristics | ✓ | ✓ |
-|   ┗ Write Characteristics | ✓ | ✓ |
-|   ┗ Subscribe Characteristic Notifications | ✓ | ✓ |
-|   ┗ Discover Descriptors | ✓ | ✓ |
-|     ┗ Read Descriptors | ✓ | ✓ |
-|     ┗ Write Descriptors | ✓ | ✓ |
-
-_Note: Bluey also supports there being multiple instances of a service or characteristic that may
-have the same Uuid, differentiated by their underlying AT handle. Where possible Bluey will also
-preserve the on-device ordering of services and characteristics._
-
-## Peripheral, Service, Characteristic and Descriptor State
-
-| Peripheral Property | Windows | Android |
-|---------------------|---------|---------|
-| Address (MAC 48 or String) | ✓ | ✓ |
-| Address Type | ✓ | ✓ |
-| Name | ✓ | ✓ |
-| Tx Power Level | ✓ | ✓ |
-| Rssi | ✓ | ✓ |
-| Service Uuids | ✓ | ✓ |
-| (Primary) Services | ✓ | ✓ |
-| (Primary + Secondary) Services | ✓ | ✓ |
-| Service Data | ✓ |  |
-| Manufacturer Data | ✓ | ✓ |
-
-| Service Property | Windows | Android |
-|------------------|---------|---------|
-| Uuid | ✓ | ✓ |
-| Included Services | ✓ | ✓ |
-| Characteristics | ✓ | ✓ |
-
-| Characteristic Property | Windows | Android |
-|-------------------------|---------|---------|
-| Uuid | ✓ | ✓ |
-| Descriptors | ✓ | ✓ |
-| Value (Read/Write/Subscribe) | ✓ | ✓ |
-
-| Descriptor Property | Windows | Android |
-|-------------------------|---------|---------|
-| Uuid | ✓ | ✓ |
-| Value (Read/Write) | ✓ | ✓ |
-
-## Limitations
-
-The API currently only supports central mode (i.e. connecting to peripherals, not
-advertising peripherals)
-
-It would be good to support peripheral mode in the future as a potential means to
-help test the library via fake peripherals.
-
-There's currently no support for L2CAP sockets.
-
 # API
 
 The entry point into the API is through the creation of a `Session` which is the
@@ -279,7 +295,8 @@ underlying MAC address for bluetooth devices or otherwise it's a String
 to and from a `String` so it's possible for an application to save/serialize
 an address for being able to use with the API again in the future. (E.g. so
 an application can remember a user's choice of device to speed up reconnecting
-again in the future).
+again in the future). Connecting to a saved address without scanning, via
+`Session::declare_peripheral()`, is currently supported on Windows, Linux and Android.
 
 # Design
 
@@ -353,7 +370,6 @@ e.g. indirectly map peripheral IDs from events to peripherals.
 of a service of characteristic with the same uuid (differentiated by their AT handle).
 Btleplug notifies characteristic changes by uuid which means it wouldn't be
 able to differentiate multiple instances of a characteristic.
-- Btleplug supports macOS, iOS and Linux
 
 ## Servo Web Bluetooth
 
