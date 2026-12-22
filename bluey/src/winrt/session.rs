@@ -1,7 +1,7 @@
 use async_trait::async_trait;
 use std::borrow::Cow;
 use std::char;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::convert::{TryFrom, TryInto};
 use std::future::Future;
 use std::sync::atomic::compiler_fence;
@@ -138,6 +138,7 @@ lazy_static! {
 #[derive(Debug)]
 struct WinrtSessionInner {
     watcher: BluetoothLEAdvertisementWatcher,
+    received_handler: StdMutex<Option<EventRegistrationToken>>,
     backend_bus: mpsc::UnboundedSender<BackendEvent>,
     peripherals_by_mac: DashMap<u64, WinrtPeripheral>,
     peripherals_by_handle: DashMap<PeripheralHandle, WinrtPeripheral>,
@@ -285,6 +286,7 @@ impl WinrtSession {
         Ok(WinrtSession {
             inner: Arc::new(WinrtSessionInner {
                 watcher,
+                received_handler: StdMutex::new(None),
                 backend_bus,
                 peripherals_by_mac: DashMap::new(),
                 peripherals_by_handle: DashMap::new(),
@@ -332,6 +334,15 @@ impl WinrtSession {
                 peripheral_handle
             }
             Some(winrt_peripheral) => winrt_peripheral.peripheral_handle,
+        }
+    }
+
+    fn remove_received_handler(&self) {
+        let token = self.inner.received_handler.lock().unwrap().take();
+        if let Some(token) = token {
+            if let Err(err) = self.inner.watcher.RemoveReceived(token) {
+                warn!("Failed to remove advertisement handler: {err:?}");
+            }
         }
     }
 
@@ -791,6 +802,50 @@ impl WinrtSession {
         }
     }
 
+    /// Enables or disables notifications or indications
+    async fn write_client_configuration(
+        &self, peripheral_handle: PeripheralHandle, gatt_characteristic: &GattCharacteristic,
+        config: GattClientCharacteristicConfigurationDescriptorValue,
+    ) -> Result<()> {
+        let fut = gatt_characteristic
+            .WriteClientCharacteristicConfigurationDescriptorWithResultAsync(config)?;
+        match fut.await {
+            Ok(result) => {
+                self.check_gatt_communication_status(result.Status(), result.ProtocolError())
+            }
+            Err(err) if err.code() == RO_E_CLOSED => {
+                // ObjectDisposed
+                // Device disconnection will invalidate GattCharacteristic instances
+                // and since device disconnection happens asynchronously it's possible
+                // that this is the first we'll know of a disconnect happening
+
+                warn!(
+                    "Inferred disconnect from IO error for peripheral {:?}",
+                    peripheral_handle
+                );
+                self.notify_disconnect(peripheral_handle);
+                Err(Error::PeripheralUnreachable)
+            }
+            Err(err) => Err(err.into()),
+        }
+    }
+
+    fn remove_notifications_handler(
+        &self, winrt_peripheral: &WinrtPeripheral, characteristic_handle: CharacteristicHandle,
+    ) {
+        let guard = winrt_peripheral.inner.read().unwrap();
+        // This is already gone if we disconnected
+        let Some(mut characteristic) = guard.gatt_characteristics.get_mut(&characteristic_handle)
+        else {
+            return;
+        };
+        if let Some(token) = characteristic.notifications_handler.take() {
+            if let Err(err) = characteristic.gatt_characteristic.RemoveValueChanged(token) {
+                warn!("Failed to remove notifications handler: {err:?}");
+            }
+        }
+    }
+
     fn index_services_result(
         &self, winrt_peripheral: &WinrtPeripheral, services_result: &GattDeviceServicesResult,
     ) -> Result<()> {
@@ -820,13 +875,15 @@ impl WinrtSession {
         for characteristic in characteristics {
             let attribute = characteristic.AttributeHandle()?;
             let characteristic_handle = CharacteristicHandle(attribute as u32);
-            let winrt_characteristic = WinrtCharacteristic {
-                gatt_characteristic: characteristic,
-                notifications_handler: None,
-            };
+            // Keep any existing entry since that has the handler for notifications, which can
+            // only be removed from the object that it was added to.
             guard
                 .gatt_characteristics
-                .insert(characteristic_handle, winrt_characteristic);
+                .entry(characteristic_handle)
+                .or_insert_with(|| WinrtCharacteristic {
+                    gatt_characteristic: characteristic,
+                    notifications_handler: None,
+                });
         }
 
         Ok(())
@@ -880,12 +937,33 @@ impl BackendSession for WinrtSession {
         // WinrtSession after starting scanning.
         let weak_inner = Arc::downgrade(&self.inner);
 
+        // The watcher's own filter only accepts packets with all of the services, instead of
+        // any of them. It also applies to each packet separately, so it would drop scan responses
+        // that don't repeat the services.
+        let service_uuids = filter.service_uuids.clone();
+        let matching_addresses = StdMutex::new(HashSet::new());
+
         let handler: TypedEventHandler<
             BluetoothLEAdvertisementWatcher,
             BluetoothLEAdvertisementReceivedEventArgs,
         > = TypedEventHandler::new(
             move |_sender, args: &Option<BluetoothLEAdvertisementReceivedEventArgs>| {
                 if let Some(args) = args {
+                    if !service_uuids.is_empty() {
+                        let address = args.BluetoothAddress()?;
+                        let mut matching_addresses = matching_addresses.lock().unwrap();
+                        if !matching_addresses.contains(&address) {
+                            let services = args.Advertisement()?.ServiceUuids()?;
+                            let is_match = services.into_iter().any(|guid| {
+                                Uuid::try_from_guid(&guid)
+                                    .is_ok_and(|uuid| service_uuids.contains(&uuid))
+                            });
+                            if !is_match {
+                                return Ok(());
+                            }
+                            matching_addresses.insert(address);
+                        }
+                    }
                     if let Some(inner) = weak_inner.upgrade() {
                         let session = WinrtSession::wrap_inner(inner);
                         session.on_advertisement_received(args);
@@ -895,14 +973,20 @@ impl BackendSession for WinrtSession {
             },
         );
 
-        self.inner.watcher.Received(&handler)?;
-        self.inner.watcher.Start()?;
+        self.remove_received_handler();
+        let token = self.inner.watcher.Received(&handler)?;
+        *self.inner.received_handler.lock().unwrap() = Some(token);
+        if let Err(err) = self.inner.watcher.Start() {
+            self.remove_received_handler();
+            return Err(err.into());
+        }
         Ok(())
     }
 
     async fn stop_scanning(&self) -> Result<()> {
         trace!("winrt: stop scanning");
         self.inner.watcher.Stop()?;
+        self.remove_received_handler();
         Ok(())
     }
 
@@ -1319,11 +1403,19 @@ impl BackendSession for WinrtSession {
             self.gatt_characteristic_from_handle(&winrt_peripheral, characteristic_handle)?;
 
         let props = gatt_characteristic.CharacteristicProperties()?;
-        if props & GattCharacteristicProperties::Notify != GattCharacteristicProperties::Notify {
+        let config = if props & GattCharacteristicProperties::Notify
+            == GattCharacteristicProperties::Notify
+        {
+            GattClientCharacteristicConfigurationDescriptorValue::Notify
+        } else if props & GattCharacteristicProperties::Indicate
+            == GattCharacteristicProperties::Indicate
+        {
+            GattClientCharacteristicConfigurationDescriptorValue::Indicate
+        } else {
             return Err(Error::Other(anyhow!(
-                "Attribute doesn't support notifications"
+                "Attribute doesn't support notifications or indications"
             )));
-        }
+        };
 
         {
             let guard = winrt_peripheral.inner.read().unwrap();
@@ -1372,35 +1464,13 @@ impl BackendSession for WinrtSession {
                 Some(gatt_characteristic.ValueChanged(&value_changed_handler)?);
         }
 
-        let config = GattClientCharacteristicConfigurationDescriptorValue::Notify;
-        let fut = gatt_characteristic
-            .WriteClientCharacteristicConfigurationDescriptorWithResultAsync(config)?;
-
-        match fut.await {
-            Ok(result) => {
-                self.check_gatt_communication_status(result.Status(), result.ProtocolError())?;
-                trace!(
-                    "Subscribed to notifications for characteristic {:?}",
-                    gatt_characteristic.Uuid()
-                );
-            }
-            Err(err) => {
-                if err.code() == RO_E_CLOSED {
-                    // ObjectDisposed
-                    // Device disconnection will invalidate GattCharacteristic instances
-                    // and since device disconnection happens asynchronously it's possible
-                    // that this is the first we'll know of a disconnect happening
-
-                    warn!(
-                        "Inferred disconnect from IO error for peripheral {:?}",
-                        peripheral_handle
-                    );
-                    self.notify_disconnect(peripheral_handle);
-                }
-            }
+        let result = self
+            .write_client_configuration(peripheral_handle, &gatt_characteristic, config)
+            .await;
+        if result.is_err() {
+            self.remove_notifications_handler(&winrt_peripheral, characteristic_handle);
         }
-
-        Ok(())
+        result
     }
 
     async fn gatt_characteristic_unsubscribe(
@@ -1436,34 +1506,12 @@ impl BackendSession for WinrtSession {
             gatt_characteristic
         };
 
-        let config = GattClientCharacteristicConfigurationDescriptorValue::None;
-        let fut = gatt_characteristic
-            .WriteClientCharacteristicConfigurationDescriptorWithResultAsync(config)?;
-        match fut.await {
-            Ok(result) => {
-                self.check_gatt_communication_status(result.Status(), result.ProtocolError())?;
-                trace!(
-                    "Unsubscribed from notifications for characteristic {:?}",
-                    gatt_characteristic.Uuid()
-                );
-            }
-            Err(err) => {
-                if err.code() == RO_E_CLOSED {
-                    // ObjectDisposed
-                    // Device disconnection will invalidate GattCharacteristic instances
-                    // and since device disconnection happens asynchronously it's possible
-                    // that this is the first we'll know of a disconnect happening
-
-                    warn!(
-                        "Inferred disconnect from IO error for peripheral {:?}",
-                        peripheral_handle
-                    );
-                    self.notify_disconnect(peripheral_handle);
-                }
-            }
-        }
-
-        Ok(())
+        self.write_client_configuration(
+            peripheral_handle,
+            &gatt_characteristic,
+            GattClientCharacteristicConfigurationDescriptorValue::None,
+        )
+        .await
     }
 
     async fn gatt_characteristic_discover_descriptors(
@@ -1586,6 +1634,10 @@ impl BackendSession for WinrtSession {
 
 impl From<windows::Error> for Error {
     fn from(err: windows::Error) -> Error {
+        // Objects for a peripheral are closed when it disconnects
+        if err.code() == RO_E_CLOSED {
+            return Error::PeripheralUnreachable;
+        }
         Error::Other(anyhow!(err))
     }
 }
