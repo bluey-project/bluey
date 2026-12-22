@@ -1,8 +1,6 @@
 use async_trait::async_trait;
 use std::cell::RefCell;
-use std::collections::hash_map::DefaultHasher;
 use std::collections::HashMap;
-use std::hash::{Hash, Hasher};
 use std::rc::{Rc, Weak};
 use std::sync::{
     atomic::{AtomicU32, Ordering},
@@ -22,6 +20,9 @@ use crate::corebluetooth::advertisement::{
     AdvertisementDataKey, AdvertisementDataParser, AdvertisementValue,
 };
 use crate::corebluetooth::dispatch_specific::{DispatchExt, DispatchSpecific};
+use crate::corebluetooth::handles::{
+    characteristic_handle_for, descriptor_handle_for, service_handle_for,
+};
 use crate::corebluetooth::pending::PendingRequests;
 use crate::corebluetooth::uuid_ext::UuidExt;
 use crate::uuid::BluetoothUuid;
@@ -146,22 +147,6 @@ pub enum InternalEvent {
         descriptor_uuid: Uuid,
         error: Option<String>,
     },
-}
-
-/// Many characteristics have descriptors with the same UUID, so the handle has to
-/// identify the whole path to the descriptor.
-pub(crate) fn descriptor_handle_for(
-    identifier: &str, service_uuid: Uuid, characteristic_uuid: Uuid, descriptor_uuid: Uuid,
-) -> DescriptorHandle {
-    let mut hasher = DefaultHasher::new();
-    (
-        identifier,
-        service_uuid,
-        characteristic_uuid,
-        descriptor_uuid,
-    )
-        .hash(&mut hasher);
-    DescriptorHandle(hasher.finish() as u32)
 }
 
 fn to_bluey_error(context: &str, error: &NSError) -> Error {
@@ -512,11 +497,8 @@ define_class!(
                             if let Some(cb_service) = service.downcast_ref::<CBService>() {
                                 let service_uuid = Uuid::from_cbuuid(unsafe { &cb_service.UUID() });
                                 {
-                                    // Generate service handle using UUID hash for consistency
-                                    let mut service_hasher = DefaultHasher::new();
-                                    service_uuid.hash(&mut service_hasher);
                                     let service_handle =
-                                        ServiceHandle(service_hasher.finish() as u32);
+                                        service_handle_for(&identifier, service_uuid);
 
                                     // Store service by handle for characteristic discovery
                                     dispatch_state
@@ -618,12 +600,11 @@ define_class!(
                                     let cb_properties = unsafe { cb_characteristic.properties() };
                                     let properties = cb_properties.0 as u32; // Convert to u32
 
-                                    // Generate characteristic handle using UUID hash for consistency
-                                    let mut characteristic_hasher =
-                                        std::collections::hash_map::DefaultHasher::new();
-                                    characteristic_uuid.hash(&mut characteristic_hasher);
-                                    let characteristic_handle =
-                                        CharacteristicHandle(characteristic_hasher.finish() as u32);
+                                    let characteristic_handle = characteristic_handle_for(
+                                        &identifier,
+                                        service_uuid,
+                                        characteristic_uuid,
+                                    );
 
                                     // Store the characteristic by handle for later read/write operations
                                     dispatch_state

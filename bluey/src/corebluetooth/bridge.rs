@@ -1,8 +1,6 @@
 use async_trait::async_trait;
 use std::cell::RefCell;
-use std::collections::hash_map::DefaultHasher;
 use std::collections::HashMap;
-use std::hash::{Hash, Hasher};
 use std::rc::{Rc, Weak};
 use std::sync::{
     atomic::{AtomicU32, Ordering},
@@ -22,9 +20,12 @@ use crate::corebluetooth::advertisement::{
     AdvertisementDataKey, AdvertisementDataParser, AdvertisementValue,
 };
 use crate::corebluetooth::dispatch::{
-    descriptor_handle_for, BluetoothDispatchState, CoreBluetoothDelegates, InternalEvent,
+    BluetoothDispatchState, CoreBluetoothDelegates, InternalEvent,
 };
 use crate::corebluetooth::dispatch_specific::{DispatchExt, DispatchSpecific};
+use crate::corebluetooth::handles::{
+    characteristic_handle_for, descriptor_handle_for, service_handle_for,
+};
 use crate::corebluetooth::uuid_ext::UuidExt;
 use crate::uuid::BluetoothUuid;
 
@@ -358,10 +359,7 @@ pub async fn event_bridge_task(
 
                 // Look up peripheral handle by identifier
                 if let Some(&peripheral_handle) = peripherals_by_identifier.get(&identifier) {
-                    // Generate a service handle - use UUID hash for consistency
-                    let mut hasher = std::collections::hash_map::DefaultHasher::new();
-                    service_uuid.hash(&mut hasher);
-                    let service_handle = ServiceHandle(hasher.finish() as u32);
+                    let service_handle = service_handle_for(&identifier, service_uuid);
 
                     // Send GATT service event to backend
                     if let Err(_) = backend_bus.send(BackendEvent::GattService {
@@ -414,14 +412,10 @@ pub async fn event_bridge_task(
 
                 // Look up peripheral handle by identifier
                 if let Some(&peripheral_handle) = peripherals_by_identifier.get(&identifier) {
-                    // Generate handles using UUID hashes for consistency
-                    let mut service_hasher = std::collections::hash_map::DefaultHasher::new();
-                    service_uuid.hash(&mut service_hasher);
-                    let service_handle = ServiceHandle(service_hasher.finish() as u32);
+                    let service_handle = service_handle_for(&identifier, service_uuid);
 
-                    let mut char_hasher = std::collections::hash_map::DefaultHasher::new();
-                    characteristic_uuid.hash(&mut char_hasher);
-                    let characteristic_handle = CharacteristicHandle(char_hasher.finish() as u32);
+                    let characteristic_handle =
+                        characteristic_handle_for(&identifier, service_uuid, characteristic_uuid);
 
                     // Convert properties to CharacteristicProperties
                     let char_properties =
@@ -460,10 +454,7 @@ pub async fn event_bridge_task(
 
                 // Look up peripheral handle by identifier
                 if let Some(&peripheral_handle) = peripherals_by_identifier.get(&identifier) {
-                    // Generate service handle using UUID hash for consistency
-                    let mut service_hasher = std::collections::hash_map::DefaultHasher::new();
-                    service_uuid.hash(&mut service_hasher);
-                    let service_handle = ServiceHandle(service_hasher.finish() as u32);
+                    let service_handle = service_handle_for(&identifier, service_uuid);
 
                     // Send GattCharacteristicsComplete event to backend
                     if let Err(_) = backend_bus.send(BackendEvent::GattCharacteristicsComplete {
@@ -494,19 +485,11 @@ pub async fn event_bridge_task(
 
                 // Look up peripheral handle by identifier
                 if let Some(&peripheral_handle) = peripherals_by_identifier.get(&identifier) {
-                    // Generate parent service handle using UUID hash for consistency
-                    let mut parent_service_hasher =
-                        std::collections::hash_map::DefaultHasher::new();
-                    parent_service_uuid.hash(&mut parent_service_hasher);
                     let parent_service_handle =
-                        ServiceHandle(parent_service_hasher.finish() as u32);
+                        service_handle_for(&identifier, parent_service_uuid);
 
-                    // Generate included service handle using UUID hash for consistency
-                    let mut included_service_hasher =
-                        std::collections::hash_map::DefaultHasher::new();
-                    included_service_uuid.hash(&mut included_service_hasher);
                     let included_service_handle =
-                        ServiceHandle(included_service_hasher.finish() as u32);
+                        service_handle_for(&identifier, included_service_uuid);
 
                     // Send GATT included service event to backend
                     if let Err(_) = backend_bus.send(BackendEvent::GattIncludedService {
@@ -538,10 +521,7 @@ pub async fn event_bridge_task(
 
                 // Look up peripheral handle by identifier
                 if let Some(&peripheral_handle) = peripherals_by_identifier.get(&identifier) {
-                    // Generate service handle using UUID hash for consistency
-                    let mut service_hasher = std::collections::hash_map::DefaultHasher::new();
-                    service_uuid.hash(&mut service_hasher);
-                    let service_handle = ServiceHandle(service_hasher.finish() as u32);
+                    let service_handle = service_handle_for(&identifier, service_uuid);
 
                     // Send GattIncludedServicesComplete event to backend
                     if let Err(_) = backend_bus.send(BackendEvent::GattIncludedServicesComplete {
@@ -576,17 +556,10 @@ pub async fn event_bridge_task(
 
                 // Look up peripheral handle by identifier
                 if let Some(&peripheral_handle) = peripherals_by_identifier.get(&identifier) {
-                    // Generate service handle using UUID hash for consistency
-                    let mut service_hasher = std::collections::hash_map::DefaultHasher::new();
-                    service_uuid.hash(&mut service_hasher);
-                    let service_handle = ServiceHandle(service_hasher.finish() as u32);
+                    let service_handle = service_handle_for(&identifier, service_uuid);
 
-                    // Generate characteristic handle using UUID hash for consistency
-                    let mut characteristic_hasher =
-                        std::collections::hash_map::DefaultHasher::new();
-                    characteristic_uuid.hash(&mut characteristic_hasher);
                     let characteristic_handle =
-                        CharacteristicHandle(characteristic_hasher.finish() as u32);
+                        characteristic_handle_for(&identifier, service_uuid, characteristic_uuid);
 
                     // Send GattCharacteristicNotify event to backend (for both reads and notifications)
                     if let Err(_) = backend_bus.send(BackendEvent::GattCharacteristicNotify {
@@ -656,17 +629,10 @@ pub async fn event_bridge_task(
 
                 // Look up peripheral handle by identifier
                 if let Some(&peripheral_handle) = peripherals_by_identifier.get(&identifier) {
-                    // Generate service handle using UUID hash for consistency
-                    let mut service_hasher = std::collections::hash_map::DefaultHasher::new();
-                    service_uuid.hash(&mut service_hasher);
-                    let service_handle = ServiceHandle(service_hasher.finish() as u32);
+                    let service_handle = service_handle_for(&identifier, service_uuid);
 
-                    // Generate characteristic handle using UUID hash for consistency
-                    let mut characteristic_hasher =
-                        std::collections::hash_map::DefaultHasher::new();
-                    characteristic_uuid.hash(&mut characteristic_hasher);
                     let characteristic_handle =
-                        CharacteristicHandle(characteristic_hasher.finish() as u32);
+                        characteristic_handle_for(&identifier, service_uuid, characteristic_uuid);
 
                     let descriptor_handle = descriptor_handle_for(
                         &identifier,
@@ -708,17 +674,10 @@ pub async fn event_bridge_task(
 
                 // Look up peripheral handle by identifier
                 if let Some(&peripheral_handle) = peripherals_by_identifier.get(&identifier) {
-                    // Generate service handle using UUID hash for consistency
-                    let mut service_hasher = std::collections::hash_map::DefaultHasher::new();
-                    service_uuid.hash(&mut service_hasher);
-                    let service_handle = ServiceHandle(service_hasher.finish() as u32);
+                    let service_handle = service_handle_for(&identifier, service_uuid);
 
-                    // Generate characteristic handle using UUID hash for consistency
-                    let mut characteristic_hasher =
-                        std::collections::hash_map::DefaultHasher::new();
-                    characteristic_uuid.hash(&mut characteristic_hasher);
                     let characteristic_handle =
-                        CharacteristicHandle(characteristic_hasher.finish() as u32);
+                        characteristic_handle_for(&identifier, service_uuid, characteristic_uuid);
 
                     // Send GattDescriptorsComplete event to backend
                     if let Err(_) = backend_bus.send(BackendEvent::GattDescriptorsComplete {
