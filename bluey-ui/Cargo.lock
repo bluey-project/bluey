@@ -279,6 +279,7 @@ dependencies = [
  "jni",
  "js-sys",
  "lazy_static",
+ "libc",
  "log",
  "objc2 0.6.5",
  "objc2-core-bluetooth",

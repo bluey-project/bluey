@@ -496,7 +496,7 @@ impl BackendSession for LinuxSession {
         true
     }
     fn supports_l2cap(&self) -> bool {
-        false
+        true
     }
     fn has_scan_permission(&self) -> bool {
         true // Linux doesn't require explicit scan permissions
@@ -707,9 +707,19 @@ impl BackendSession for LinuxSession {
     }
 
     async fn peripheral_open_l2cap_channel(
-        &self, _peripheral_handle: PeripheralHandle, _psm: u16, _security: L2capSecurity,
+        &self, peripheral_handle: PeripheralHandle, psm: u16, security: L2capSecurity,
     ) -> Result<Box<dyn BackendL2capStream>> {
-        Err(Error::Unsupported)
+        let peripheral = self.linux_peripheral_from_handle(peripheral_handle)?;
+        if !peripheral.link.is_connected() {
+            return Err(Error::PeripheralUnreachable);
+        }
+        let open = super::l2cap::open(&self.adapter, &peripheral.device, psm, security);
+        let stream = peripheral
+            .link
+            .until_disconnected(open)
+            .await
+            .ok_or(Error::PeripheralUnreachable)??;
+        Ok(Box::new(stream))
     }
 
     async fn peripheral_discover_gatt_services(
